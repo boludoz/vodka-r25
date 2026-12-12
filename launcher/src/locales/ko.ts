@@ -1164,5 +1164,9 @@ export default {
   "{0}/{1} Verified": "{0}/{1} 검증됨",
   "{0}/{1} runtimes verified": "런타임 {0}/{1} 검증됨",
   "−1 Level": "−1단계",
-  "−2 Levels": "−2단계"
+  "−2 Levels": "−2단계",
+  "Rain Clouds & Coverage Fix": "비 구름 및 강우량 수정",
+  "Fixes sunny-sky calendar rain and restores light rain visibility.": "맑은 하늘에 내리는 비를 수정하고 가벼운 비의 가시성을 복원합니다.",
+  "Enables native first-person view in the camera cycle and vehicles (F7 toggles live).": "카메라 전환 및 차량에서 기본 1인칭 시점을 활성화합니다 (F7로 즉시 전환).",
+  "NRD hit reconstruction": "NRD 히트 재구성",
 } satisfies Record<string, string>

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 const FIRST_PERSON: u32 = 2;
 
-static ON: AtomicBool = AtomicBool::new(false);
+static ON: AtomicBool = AtomicBool::new(true);
 /// The mode is ours, and what the title's was.
 static HELD: AtomicBool = AtomicBool::new(false);
 static SAVED: AtomicU32 = AtomicU32::new(0);
@@ -58,6 +58,8 @@ mod tests {
 
     #[test]
     fn holds_first_person_and_gives_the_titles_mode_back() {
+        assert!(on());
+        set(false);
         let mut mode = 1u32;
         // SAFETY: a u32 of the test's own.
         let mut select = || unsafe {
@@ -72,5 +74,6 @@ mod tests {
         set(false);
         assert_eq!(select(), 1);
         assert_eq!(select(), 1);
+        set(true);
     }
 }

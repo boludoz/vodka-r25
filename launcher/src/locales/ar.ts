@@ -895,5 +895,9 @@ export default {
   "{0}/{1} Verified": "تم التحقق من {0}/{1}",
   "{0}/{1} runtimes verified": "مكونات التشغيل التي تم التحقق منها: {0}/{1}",
   "−1 Level": "خفض مستوى واحد",
-  "−2 Levels": "خفض مستويين"
+  "−2 Levels": "خفض مستويين",
+  "Rain Clouds & Coverage Fix": "إصلاح سحب المطر وكثافته",
+  "Fixes sunny-sky calendar rain and restores light rain visibility.": "يصلح المطر تحت سماء صافية ويعيد وضوح المطر الخفيف.",
+  "Enables native first-person view in the camera cycle and vehicles (F7 toggles live).": "يفعّل منظور الشخص الأول الأصلي في تبديل الكاميرا والمركبات (F7 للتبديل مباشرة).",
+  "NRD hit reconstruction": "إعادة بناء الضربات NRD",
 } satisfies Record<string, string>

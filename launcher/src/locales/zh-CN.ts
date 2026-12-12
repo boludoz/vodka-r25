@@ -1149,5 +1149,9 @@ export default {
   "{0}/{1} runtimes verified": "已校验 {0}/{1} 项运行库",
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0}：「电脑检查」中还有 {1} 项修复{2}尚未应用（{3}）。请在下方应用后重试。",
   "−1 Level": "降低 1 级",
-  "−2 Levels": "降低 2 级"
+  "−2 Levels": "降低 2 级",
+  "Rain Clouds & Coverage Fix": "雨云与降雨覆盖修复",
+  "Fixes sunny-sky calendar rain and restores light rain visibility.": "修复晴天下雨问题并恢复小雨可见度。",
+  "Enables native first-person view in the camera cycle and vehicles (F7 toggles live).": "在镜头切换和载具中启用原生第一人称视角（按 F7 实时开关）。",
+  "NRD hit reconstruction": "NRD 命中重建",
 } satisfies Record<string, string>

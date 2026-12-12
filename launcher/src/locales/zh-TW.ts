@@ -1195,5 +1195,9 @@ export default {
   "{0}: {1} PC Setup fixes are not applied yet ({2}). Apply them below and try again.": "{0}：還有 {1} 項電腦檢查修復尚未應用（{2}）。請在下方應用後重試。",
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0}：「電腦設定」中還有 {1} 項修復{2}尚未套用（{3}）。請在下方套用後再試一次。",
   "−1 Level": "降低 1 級",
-  "−2 Levels": "降低 2 級"
+  "−2 Levels": "降低 2 級",
+  "Rain Clouds & Coverage Fix": "雨雲與降雨覆蓋修復",
+  "Fixes sunny-sky calendar rain and restores light rain visibility.": "修復晴天下雨問題並恢復小雨能見度。",
+  "Enables native first-person view in the camera cycle and vehicles (F7 toggles live).": "在鏡頭切換和載具中啟用原生第一人稱視角（按 F7 即時開關）。",
+  "NRD hit reconstruction": "NRD 命中重建",
 } satisfies Record<string, string>

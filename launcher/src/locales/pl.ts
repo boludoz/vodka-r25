@@ -895,5 +895,9 @@ export default {
   "{0}/{1} Verified": "Zweryfikowano {0}/{1}",
   "{0}/{1} runtimes verified": "Zweryfikowane komponenty: {0}/{1}",
   "−1 Level": "−1 poziom",
-  "−2 Levels": "−2 poziomy"
+  "−2 Levels": "−2 poziomy",
+  "Rain Clouds & Coverage Fix": "Poprawka chmur deszczowych i opadów",
+  "Fixes sunny-sky calendar rain and restores light rain visibility.": "Naprawia deszcz przy bezchmurnym niebie i przywraca widoczność lekkiego deszczu.",
+  "Enables native first-person view in the camera cycle and vehicles (F7 toggles live).": "Włącza natywny widok z pierwszej osoby w cyklu kamery i pojazdach (F7 przełącza na żywo).",
+  "NRD hit reconstruction": "Rekonstrukcja trafień NRD",
 } satisfies Record<string, string>

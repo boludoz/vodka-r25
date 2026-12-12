@@ -1196,5 +1196,9 @@ export default {
   "{0}/{1} runtimes verified": "{0}/{1} composants vérifiés",
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0} : {1} correctif(s) de Configuration PC {2} pas encore appliqué(s) ({3}). Appliquez-les ci-dessous puis réessayez.",
   "−1 Level": "−1 niveau",
-  "−2 Levels": "−2 niveaux"
+  "−2 Levels": "−2 niveaux",
+  "Rain Clouds & Coverage Fix": "Correctif nuages et couverture de pluie",
+  "Fixes sunny-sky calendar rain and restores light rain visibility.": "Corrige la pluie sous ciel dégagé et restaure la visibilité de la pluie légère.",
+  "Enables native first-person view in the camera cycle and vehicles (F7 toggles live).": "Active la vue à la première personne native dans le cycle de caméra et en véhicule (F7 bascule en direct).",
+  "NRD hit reconstruction": "Reconstruction des impacts NRD",
 } satisfies Record<string, string>
