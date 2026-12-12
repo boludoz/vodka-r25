@@ -428,12 +428,11 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads (joined) and keyboard. While the menu takes the
 /// input the title gets a pad at rest and no keys.
-fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
+fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 11] = [
+    // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down.
+    const KEYS: [(u8, u32); 10] = [
         (0x79, menu::TOGGLE),
-        (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),
@@ -468,7 +467,6 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
     let anything = !keys.is_empty() || pad.pressed();
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let taken = menu::input_with_keys(held, anything, &raw_vks);
-    keys.retain(|key| key.virtual_key != 0x76);
     mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
     mnk::update_pad_cursor(pad.pressed(), !raw_vks.is_empty());
     let holding = larp_gpu::pipeline::holding_input();

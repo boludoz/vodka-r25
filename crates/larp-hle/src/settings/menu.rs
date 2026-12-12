@@ -25,8 +25,6 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
-/// F7 switches the `first_person` option even when the menu is closed.
-pub const FIRST_PERSON: u32 = 0x200;
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
@@ -248,14 +246,6 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
 
     let pressed = held & !s.menu.held;
     s.menu.held = held;
-    if pressed & FIRST_PERSON != 0
-        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
-    {
-        change(s, o, Some(usize::from(!crate::firstperson::on())));
-        if s.menu.open {
-            show(s);
-        }
-    }
     if pressed & TOGGLE != 0 {
         if s.menu.open {
             close(s);

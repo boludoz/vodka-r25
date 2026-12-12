@@ -508,7 +508,7 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_generator: 'DLSS needs an RTX card. FSR works on most GPUs.',
   reflex: 'Reduces the delay between input and what you see.',
   texture_detail: 'Lower this if you run out of video memory.',
-  first_person: 'Enables native first-person view in the camera cycle and vehicles (F7 toggles live).',
+  first_person: 'Enables native first-person view in the camera cycle (Back / View / V) and vehicles.',
   motion_blur: 'Blurs movement to make it look smoother.',
   depth_of_field: 'Blurs objects outside the focus area.',
   vignette: 'Darkens the corners of the screen.',

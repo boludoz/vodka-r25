@@ -1152,6 +1152,6 @@ export default {
   "−2 Levels": "降低 2 级",
   "Rain Clouds & Coverage Fix": "雨云与降雨覆盖修复",
   "Fixes sunny-sky calendar rain and restores light rain visibility.": "修复晴天下雨问题并恢复小雨可见度。",
-  "Enables native first-person view in the camera cycle and vehicles (F7 toggles live).": "在镜头切换和载具中启用原生第一人称视角（按 F7 实时开关）。",
+  "Enables native first-person view in the camera cycle (Back / View / V) and vehicles.": "在镜头切换（Back / View / V）和载具中启用原生第一人称视角。",
   "NRD hit reconstruction": "NRD 命中重建",
 } satisfies Record<string, string>

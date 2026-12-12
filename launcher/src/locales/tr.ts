@@ -898,6 +898,6 @@ export default {
   "−2 Levels": "−2 seviye",
   "Rain Clouds & Coverage Fix": "Yağmur Bulutları ve Kapsama Düzeltmesi",
   "Fixes sunny-sky calendar rain and restores light rain visibility.": "Güneşli gökyüzünde yağmur hatasını düzeltir ve hafif yağmur görünürlüğünü geri yükler.",
-  "Enables native first-person view in the camera cycle and vehicles (F7 toggles live).": "Kamera döngüsünde ve araçlarda yerel birinci şahıs görünümünü etkinleştirir (F7 anlık değiştirir).",
+  "Enables native first-person view in the camera cycle (Back / View / V) and vehicles.": "Kamera döngüsünde (Back / View / V) ve araçlarda yerel birinci şahıs görünümünü etkinleştirir.",
   "NRD hit reconstruction": "NRD İsabet Yeniden Oluşturma",
 } satisfies Record<string, string>

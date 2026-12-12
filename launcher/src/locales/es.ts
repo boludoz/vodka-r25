@@ -898,6 +898,6 @@ export default {
   "−2 Levels": "−2 niveles",
   "Rain Clouds & Coverage Fix": "Corrección de nubes y lluvia",
   "Fixes sunny-sky calendar rain and restores light rain visibility.": "Corrige la lluvia con cielo despejado y restaura la visibilidad de la lluvia ligera.",
-  "Enables native first-person view in the camera cycle and vehicles (F7 toggles live).": "Activa la primera persona nativa al ciclar la cámara y en vehículos (F7 la alterna en vivo).",
+  "Enables native first-person view in the camera cycle (Back / View / V) and vehicles.": "Activa la primera persona nativa al ciclar la cámara (Back / View / V) y en vehículos.",
   "NRD hit reconstruction": "Reconstrucción de impactos NRD",
 } satisfies Record<string, string>

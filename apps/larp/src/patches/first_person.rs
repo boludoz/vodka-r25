@@ -11,7 +11,6 @@ use super::{HookOp, install_ops, read, write};
 const ACTION_VIEW_CYCLE_NEXT: u32 = 0xbd4a_4d8d;
 const ACTION_VIEW_CYCLE_ALT: u32 = 0xb363_75c2;
 
-static LAST_TOGGLE_STATE: AtomicBool = AtomicBool::new(false);
 static LAST_VIEW_MODE_MGR: AtomicUsize = AtomicUsize::new(0);
 static FP_JUST_EXITED: AtomicBool = AtomicBool::new(false);
 static FP_LOGGED_MODES: AtomicU32 = AtomicU32::new(0);
@@ -226,17 +225,6 @@ unsafe extern "system" fn fp_enforce_restrictions(mgr: *mut u8) {
     let set_addr = ADDR_SET_VIEW_MODE.load(Ordering::Acquire);
     let enabled = larp_hle::firstperson::on();
     unsafe {
-        if LAST_TOGGLE_STATE.swap(enabled, Ordering::AcqRel) != enabled && set_addr != 0 {
-            let set_mode: unsafe extern "system" fn(*mut u8, i32) = std::mem::transmute(set_addr);
-            if enabled {
-                set_mode(mgr, 2);
-                write::<i32>(m + 0xac, 0);
-                write::<u8>(m + 0xd9, 0);
-            } else {
-                set_mode(mgr, 0);
-                write::<u8>(m + 0xd8, 1);
-            }
-        }
         let enforce: unsafe extern "system" fn(*mut u8) = std::mem::transmute(enforce_addr);
         if !enabled {
             if read::<i32>(m + 0x98) == 2 && set_addr != 0 {
@@ -368,7 +356,6 @@ pub fn install(blake3_hex: &str, base: usize) {
             ADDR_SET_VIEW_MODE.store(base + fp.set_view_mode, Ordering::Release);
             ADDR_FP_HEAD_POS.store(base + fp.head_pos, Ordering::Release);
             ADDR_FP_PITCH_OFFSET.store(base + fp.pitch_offset, Ordering::Release);
-            LAST_TOGGLE_STATE.store(larp_hle::firstperson::on(), Ordering::Release);
             tracing::info!("first_person: installed {n}/7 hooks (view cycle, head-bone vehicle cam, camera menu)");
         }
         Err(why) => tracing::warn!("first_person: install failed: {why}"),
