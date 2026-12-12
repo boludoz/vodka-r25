@@ -313,11 +313,7 @@ fn submit_cut(this: This, lists: &[This]) {
                 held.push_back(Held::Run(taken, order, [0; 2]));
             }
         }
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-            WAITING_LEN.store(waiting.len(), Ordering::Release);
-        }
+        register_waiting(this);
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
@@ -330,7 +326,8 @@ fn submit_cut(this: This, lists: &[This]) {
 pub(crate) struct Ahead {
     queue: usize,
     to: usize,
-    head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+    head: Option<(Vec<crate::list::Detached>, Vec<usize>)>,
+    head_counts: Vec<usize>,
     tail: crate::list::Parts,
     lists: usize,
 }
@@ -342,12 +339,14 @@ unsafe impl Send for Ahead {}
 impl Ahead {
     fn take(this: This, lists: &[This]) -> Ahead {
         let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
-        let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
+        let head_counts = crate::host::sendprep::ahead_counts(&lists[..cut]);
+        let head = (cut > 0).then(|| crate::list::detach(&lists[..cut]));
         let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
         Ahead {
             queue: this as usize,
             to: crate::queues::for_kind(queue(this).kind),
             head,
+            head_counts,
             tail,
             lists: lists.len(),
         }
@@ -362,18 +361,15 @@ impl Ahead {
         let Some(host) = crate::host::host() else {
             return;
         };
-        let (now, behind) = if lock(&queue(this).held).is_empty() {
-            (self.head, Vec::new())
-        } else {
-            (Vec::new(), self.head)
-        };
-        for (taken, order) in now {
-            host.execute_late(taken, order, self.to, [0; 2]);
+        let mut behind = self.head;
+        let ready = behind.is_some() && lock(&queue(this).held).is_empty();
+        if ready && let Some((taken, order)) = behind.take() {
+            crate::host::sendprep::execute_ahead(host, taken, order, self.head_counts, self.to);
         }
         let mut pushed = false;
         {
             let mut held = lock(&queue(this).held);
-            for (taken, order) in behind {
+            if let Some((taken, order)) = behind {
                 held.push_back(Held::Run(taken, order, [0; 2]));
                 pushed = true;
             }
@@ -384,13 +380,17 @@ impl Ahead {
             }
         }
         if pushed {
-            let mut waiting = lock(&WAITING);
-            if !waiting.contains(&(this as usize)) {
-                waiting.push(this as usize);
-                WAITING_LEN.store(waiting.len(), Ordering::Release);
-            }
+            register_waiting(this);
         }
         release_held(false, Releaser::Queue);
+    }
+}
+
+fn register_waiting(this: This) {
+    let mut waiting = lock(&WAITING);
+    if !waiting.contains(&(this as usize)) {
+        waiting.push(this as usize);
+        WAITING_LEN.store(waiting.len(), Ordering::Release);
     }
 }
 
@@ -416,9 +416,6 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// [`RELEASING`].
 pub(crate) fn release_held(all: bool, by: Releaser) {
     if WAITING_LEN.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    if lock(&WAITING).is_empty() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
@@ -488,7 +485,7 @@ fn drain_held(all: bool) {
     let mut at_value;
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
+        let queues = smallvec::SmallVec::<[usize; 4]>::from_slice(&lock(&WAITING));
         let mut moved = false;
         for q in queues {
             // SAFETY: a live queue: one is freed and taken off the list
@@ -604,7 +601,7 @@ fn drain_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence.addr(), value) {
+                        if !crate::host::late_signal(fence.as_this(), value) {
                             crate::fence::set(fence.as_this(), value);
                         }
                     }
@@ -911,7 +908,7 @@ fn signal_now(this: This, fence: This, value: u64) -> HRESULT {
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
-    if crate::host::late_signal(fence as usize, value) {
+    if crate::host::late_signal(fence, value) {
         return S_OK;
     }
     let _ = this;
@@ -969,14 +966,7 @@ fn wait_now(this: This, fence: This, value: u64) {
                     "queues: a queue waits for a fence not reached yet"
                 );
             }
-        }
-        if behind {
-            {
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
-            }
+            register_waiting(this);
             // The fence may have got there meanwhile.
             release_held(false, Releaser::Queue);
         }

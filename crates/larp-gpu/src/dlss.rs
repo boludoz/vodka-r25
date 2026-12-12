@@ -609,10 +609,6 @@ pub fn rr_at_start() -> bool {
     rr_available() && asked_upscaler() == DLSS
 }
 
-pub(crate) fn evaluated_count() -> u64 {
-    EVALUATED.load(Relaxed)
-}
-
 /// NGX's calls are not thread-safe: every one goes under this.
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -1312,8 +1308,8 @@ fn make_feature(
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
     let (feature_id, hints, preset_val) = if let Some(is_packed) = packed {
         map.set_i32(c"DLSS.Denoise.Mode", 1);
-        map.set_i32(c"DLSS.Roughness.Mode", i32::from(is_packed));
-        map.set_i32(c"DLSS.Use.HW.Depth", 1);
+        map.set_u32(c"DLSS.Roughness.Mode", u32::from(is_packed));
+        map.set_u32(c"DLSS.Use.HW.Depth", 1);
         (
             NGX_FEATURE_SUPER_SAMPLING_DENOISING,
             [
@@ -1496,9 +1492,15 @@ fn prewarm_sr() -> bool {
         && crate::cardmem::figures().is_some_and(|m| prewarm_room(m.budget, m.used))
 }
 
+// A new feature and a failed evaluation both have no usable history.
+// Called under the NGX lock, like evaluated().
+fn reset_history(last: u64, dispatch: u64, requested: bool) -> bool {
+    requested || last == 0 || last.checked_add(1) != Some(dispatch)
+}
+
 impl Feature {
     fn needs_reset(&self, dispatch: u64, reset: bool) -> bool {
-        reset || self.last_evaluated.load(Relaxed).checked_add(1) != Some(dispatch)
+        reset_history(self.last_evaluated.load(Relaxed), dispatch, reset)
     }
 
     fn evaluated(&self, dispatch: u64, result: u32) {
@@ -1754,7 +1756,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         ran = true;
         // The colour's host copy once, for the upscaler and Ray Reconstruction both.
         let color_res = input_resource(list, title_color).cloned();
-        let found = (color_res.as_ref().map(Interface::as_raw), input(list, depth), input(list, vectors), output(list, out));
+        let depth_res = input_resource(list, depth);
+        let found = (color_res.as_ref().map(Interface::as_raw), depth_res.map(Interface::as_raw), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -1789,14 +1792,23 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             r.as_raw()
         });
 
-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
+        // The title mask wins below. Avoid generating an unused full-resolution
+        // luminance mask, its input sample and the pair of UAV transitions.
+        let mask_source = color_res.as_ref().filter(|_| reactive.is_none());
+        let mut evaluated_reset = reset;
+        let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
+        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, mask_source, vtc.is_some(), depth_res.zip(vtc.map(|m| [m[2][2], m[3][2]]))) {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
             if let Some(feature) = feature {
                 crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
                 let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
                 let wtv = guides.view.map(|v| v.world_to_view);
-                let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
+                // A scalar hit guide needs both transforms; an explicit specular
+                // motion guide takes precedence over the derived path.
+                let hit = guides.hit.as_ref().filter(|_| {
+                    guides.specular_mv.is_none() && wtv.is_some() && vtc.is_some()
+                });
                 let rr_reset = reset || crate::rr::switching(true);
                 let rr_reactive = reactive.or_else(|| guides.reactive.as_ref().map(Interface::as_raw));
                 let (result, rr_reset) = {
@@ -1807,7 +1819,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
                     map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
                     map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                    map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                    map.set_resource(c"DLSSD.SpecularHitDistance", hit.map_or(std::ptr::null_mut(), Interface::as_raw));
                     map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", rr_reactive.unwrap_or(std::ptr::null_mut()));
                     map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
                     map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
@@ -1838,7 +1850,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             }
                         }
                     }
+                    evaluated_reset = rr_reset;
                     crate::rr::took(true);
+                    crate::rr::nrd_evaluated(guides.nrd && hit.is_some());
                     crate::rr::eval_succeeded();
                     EVALUATED.fetch_add(1, Relaxed);
                     RESETS.fetch_add(u64::from(rr_reset), Relaxed);
@@ -1881,6 +1895,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             state.after_foreign(list);
             list.hold(Box::new(feature));
             if succeeded(result) {
+                evaluated_reset = sr_reset;
                 crate::rr::took(false);
                 EVALUATED.fetch_add(1, Relaxed);
                 RESETS.fetch_add(u64::from(sr_reset), Relaxed);
@@ -1914,7 +1929,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     upscale,
                     vectors_scale: scale,
                     jitter,
-                    reset,
+                    reset: evaluated_reset,
                     planes,
                     fov,
                     depth_inverted,
@@ -2070,6 +2085,16 @@ mod tests {
     }
 
     #[test]
+    fn reset_history_only_reuses_a_successful_contiguous_dispatch() {
+        assert!(super::reset_history(0, 1, false));
+        assert!(super::reset_history(0, 25, false));
+        assert!(!super::reset_history(8, 9, false));
+        assert!(super::reset_history(8, 9, true));
+        assert!(super::reset_history(8, 10, false));
+        assert!(super::reset_history(u64::MAX, 0, false));
+    }
+
+    #[test]
     fn sr_prewarm_respects_budget_and_available_room() {
         assert!(!super::prewarm_room(8 << 30, 1 << 30));
         assert!(!super::prewarm_room(11 << 30, 10 << 30));
@@ -2094,7 +2119,7 @@ mod tests {
     /// widths, gives that mode's perf-quality value.
     #[test]
     fn perf_quality_by_mode_on_the_grid() {
-        let modes = [(1.0, 5), (0.77, 2), (2.0 / 3.0, 2), (0.58, 1), (0.5, 0), (1.0 / 3.0, 3)];
+        let modes = [(1.0, 5), (0.77, 2), (0.725, 2), (2.0 / 3.0, 2), (0.58, 1), (0.5, 0), (1.0 / 3.0, 3)];
         for output in [1280, 1920, 2560, 3440, 3840] {
             for (scale, expected) in modes {
                 let lines = (f64::from(output) * scale / 16.0 + 0.5).floor() as i32;

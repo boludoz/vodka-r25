@@ -47,6 +47,7 @@ pub enum Target {
     Sharpener,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
+    NrdHit,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -88,7 +89,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
-            Target::RayReconstruction => Some("off"),
+            Target::RayReconstruction | Target::NrdHit => Some("off"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
@@ -115,6 +116,7 @@ impl Target {
             | Target::Sharpening
             | Target::Sharpener
             | Target::RayReconstruction
+            | Target::NrdHit
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -430,11 +432,12 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Native uses DLAA with DLSS. Series S supports up to 2560x1440 (experimental). At 1920x1080, Quality renders at 1280x720.",
+        about: "DLSS Native uses DLAA. Series S up to 2560x1440 (experimental). Quality Plus uses 72.5%. At 1920x1080, Quality renders at 1280x720.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
             c("ultra quality", 0.77),
+            c("quality plus", 0.725),
             c("quality", 2.0 / 3.0),
             c("balanced", 0.58),
             c("performance", 0.5),
@@ -484,6 +487,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_RR"),
+    },
+    Setting {
+        key: "nrd_hit",
+        page: Page::Picture,
+        label: "NRD hit reconstruction",
+        about: "Experimental REBLUR 3x3 repair of missing reflection distances for DLSS RR. No temporal NRD color filter. Off restores the original guide.",
+        target: Target::NrdHit,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "frame_generation",

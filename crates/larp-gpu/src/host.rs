@@ -4178,17 +4178,6 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
     }
 }
 
-/// Of the line's things in order (a flight: its host queue and the value
-/// signalled on that queue's fence behind it; a write or a signal behind a
-/// flight: `None`): how many, from the front, can be landed when the card
-/// has reached `completed` on each queue's fence: everything ahead of the
-/// first flight it has not run. A later flight never lands before an
-/// earlier one, whichever queue each ran on, and what follows a flight (its
-/// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
-}
-
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
@@ -4703,8 +4692,8 @@ enum Late {
     /// bytes, and the value of the flight's host queue fence from which the
     /// card has run everything before the write ([`Sent`]'s `writes`).
     Write(usize, crate::queue::Written, usize, u64),
-    /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    /// The title may release its fence before the preceding flights settle.
+    Signal(crate::fence::FenceRef, u64),
 }
 
 struct Line {
@@ -4743,16 +4732,53 @@ struct Line {
 // into; touched under the lock.
 unsafe impl Send for Line {}
 
-static LINE: Mutex<Line> = Mutex::new(Line {
-    line: Vec::new(),
-    written: Vec::new(),
-    by_copy: Vec::new(),
-    lists: 0,
-    settling: false,
-    poke: false,
-    landed: Vec::new(),
-    in_hand: Vec::new(),
-});
+impl Line {
+    const fn new() -> Self {
+        Self {
+            line: Vec::new(),
+            written: Vec::new(),
+            by_copy: Vec::new(),
+            lists: 0,
+            settling: false,
+            poke: false,
+            landed: Vec::new(),
+            in_hand: Vec::new(),
+        }
+    }
+
+    /// Take everything before the first unfinished flight, including writes and
+    /// signals behind completed flights. Neither queue can pass the other.
+    /// If the front is blocked, return the fence to wait for without taking anything.
+    fn take_ready(&mut self, completed: [u64; 2], items: &mut Vec<Late>) -> Result<(), (usize, u64)> {
+        debug_assert!(!self.line.is_empty() && items.is_empty() && self.in_hand.is_empty());
+        let mut ready = self.line.len();
+        for (i, item) in self.line.iter().enumerate() {
+            if let Late::Run(flight) = item
+                && flight.fence > completed[flight.queue]
+            {
+                if i == 0 {
+                    return Err((flight.queue, flight.fence));
+                }
+                ready = i;
+                break;
+            }
+        }
+        self.settling = true;
+        if ready == self.line.len() {
+            // Give the producers the relay's empty buffer instead of copying every flight.
+            std::mem::swap(&mut self.line, items);
+        } else {
+            items.extend(self.line.drain(..ready));
+        }
+        self.in_hand.extend(items.iter().filter_map(|item| match item {
+            Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
+            _ => None,
+        }));
+        Ok(())
+    }
+}
+
+static LINE: Mutex<Line> = Mutex::new(Line::new());
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -5824,7 +5850,7 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
-pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
+pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
     if !late() {
         return false;
     }
@@ -5832,7 +5858,8 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if line.line.is_empty() && !line.settling {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
+    line.line
+        .push(Late::Signal(crate::fence::FenceRef::retain(fence), value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -6153,44 +6180,20 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    let mut items = Vec::new();
     loop {
         let next = {
             let mut line = line();
-            loop {
-                if line.line.is_empty() {
-                    let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-                    line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
-                    continue;
-                }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
-                // SAFETY: plain queries.
-                let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
-                if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
-                }
-                line.settling = true;
-                let items: Vec<Late> = line.line.drain(..n).collect();
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
-                        Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
-                        _ => None,
-                    })
-                    .collect();
-                break Ok(items);
+            while line.line.is_empty() {
+                let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+                line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
             }
+            // SAFETY: plain queries.
+            let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+            line.take_ready(completed, &mut items)
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(()) => host.relay_land(&mut items, &mut fetch),
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
@@ -6668,6 +6671,20 @@ fn coalesce_sends() -> bool {
         !std::env::var("LARP_COALESCE_SENDS")
             .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
+}
+
+fn early_sends_signal() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::renderopt::local_default("LARP_EARLY_SENDS_SIGNAL")
+            && crate::queues::for_kind(D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32)
+                == crate::queues::COMPUTE
+    })
+}
+
+fn split_sends(enabled: bool, uploads: usize, lists: usize, ends: &[usize]) -> bool {
+    // A leading empty group already signals immediately after the prepended uploads.
+    enabled && uploads != 0 && ends.first().copied().unwrap_or(lists) != 0
 }
 
 /// Closed helper command lists built during a `GRAPHICS` submission that will
@@ -9269,7 +9286,7 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(&self, items: &mut Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let _zone = larp_tracy::zone!("relay: land flights");
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
@@ -9332,7 +9349,7 @@ impl Host {
         // In the order given: what tells the title the card is done.
         let mut last = 0;
         let mut landed = Vec::new();
-        for item in items {
+        for item in items.drain(..) {
             match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
@@ -9348,7 +9365,7 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                Late::Signal(fence, value) => crate::fence::set(fence.as_this(), value),
             }
         }
         if last > 0 {
@@ -9811,6 +9828,14 @@ impl Host {
         self.ordered[queue].fetch_max(other, Ordering::AcqRel).max(other)
     }
 
+    // Both dependencies use the same fence. The earlier wait adds no ordering.
+    fn list_wait(shared: u64, untold: Option<(u64, [u32; 2])>) -> (u64, usize) {
+        match untold {
+            Some((latest, _)) if latest > shared => (latest, crate::queues::WHY_UNTOLD),
+            _ => (shared, crate::queues::WHY_SHARED),
+        }
+    }
+
     /// Before a graphics queue submission's lists (what they touch `g`) go
     /// to the card: behind each compute flight in the air they share
     /// something with ([`meet`]), behind every compute flight if the
@@ -9826,9 +9851,9 @@ impl Host {
         else {
             return;
         };
-        self.order(GRAPHICS, shared, crate::queues::WHY_SHARED);
-        if let Some((latest, found)) = untold {
-            let waited = self.order(GRAPHICS, latest, crate::queues::WHY_UNTOLD);
+        let (value, why) = Self::list_wait(shared, untold);
+        let waited = self.order(GRAPHICS, value, why) && why == crate::queues::WHY_UNTOLD;
+        if let Some((_, found)) = untold {
             crate::queues::untold_textures(GRAPHICS, found, waited);
         }
     }
@@ -9867,9 +9892,9 @@ impl Host {
         raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
         let mut found = [0; 2];
         if let Some((shared, untold)) = self.flights(GRAPHICS, floor, |flights, waited| across(COMPUTE, c, flights, waited, floor)) {
-            raise(shared, crate::queues::WHY_SHARED);
-            if let Some((latest, textures)) = untold {
-                raise(latest, crate::queues::WHY_UNTOLD);
+            let (value, why) = Self::list_wait(shared, untold);
+            raise(value, why);
+            if let Some((_, textures)) = untold {
                 found = textures;
             }
         }
@@ -10626,7 +10651,19 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
-        // The first graphics group signals after the prepended helper lists.
+        // Keep the batch's copy wait ahead of the uploads when signalling them separately.
+        if let Some(prelude) = &mut prelude_sends
+            && split_sends(
+                early_sends_signal(),
+                prelude.lists.len(),
+                lists.len(),
+                &ends,
+            )
+        {
+            self.behind_copies(queue);
+            self.flush_prelude_sends(prelude);
+        }
+        // The first graphics group signals after any remaining prepended helper lists.
         let defer_sends_signal = if prelude_sends.as_ref().is_some_and(|prelude| !prelude.is_empty()) {
             self.sends_made.swap(false, Ordering::Relaxed)
         } else {
@@ -11491,6 +11528,9 @@ impl HostList {
         }
     }
 
+    /// Marks `bits` dirty. `bits` may name more than one: each is set,
+    /// unless all of them already are (one set already must not keep
+    /// another from being set, or what it marks outlives the list's clear).
     #[inline(always)]
     fn mark_dirty(&self, bits: u16) {
         mark_fields(&self.dirty, bits);
@@ -14216,6 +14256,11 @@ impl Meter {
     /// so what shows as uneven motion is the change from
     /// one time to the next.
     fn intervals_line(&mut self) {
+        static REPORT_RT: OnceLock<bool> = OnceLock::new();
+        if *REPORT_RT.get_or_init(|| crate::renderopt::enabled("LARP_FRAME_BENCH")) {
+            let (redirected_builds, paired_copies) = crate::rt::build_activity();
+            tracing::info!(redirected_builds, paired_copies, "cumulative ray tracing activity since startup");
+        }
         let mut times = std::mem::take(&mut self.intervals);
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
@@ -14459,6 +14504,7 @@ impl Meter {
             self.logged = std::time::Instant::now();
             self.intervals_line();
             crate::submitahead::line(frames);
+            crate::rt::activity_line();
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
@@ -16615,6 +16661,75 @@ fn plan_group_actions(ends: &[usize]) -> impl Iterator<Item = GroupAction> + '_ 
 }
 
 #[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use crate::queue::Written;
+    use crate::queues::{COMPUTE, GRAPHICS};
+
+    fn run(queue: usize, fence: u64) -> Late {
+        Late::Run(Flight {
+            number: fence,
+            queue,
+            fence,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            back: Vec::new(),
+            closed: Vec::new(),
+            backs: Vec::new(),
+            touch: None,
+            layers: Vec::new(),
+            sent_at: Default::default(),
+        })
+    }
+
+    #[test]
+    fn relay_stops_at_the_first_unfinished_flight_across_queues() {
+        let mut line = Line::new();
+        let mut batch = Vec::new();
+        line.line = vec![
+            run(GRAPHICS, 5),
+            Late::Write(16, Written::Value(1), 4, 5),
+            run(COMPUTE, 9),
+            Late::Write(32, Written::Value(2), 8, 9),
+            run(GRAPHICS, 6),
+        ];
+        line.take_ready([6, 8], &mut batch).unwrap();
+        assert!(matches!(&batch[..], [Late::Run(f), Late::Write(16, ..)] if f.fence == 5));
+        assert!(line.settling);
+        assert!(matches!(&line.in_hand[..], [(16, Written::Value(1), 4)]));
+
+        batch.clear();
+        line.in_hand.clear();
+        line.settling = false;
+        assert_eq!(line.take_ready([6, 8], &mut batch), Err((COMPUTE, 9)));
+        assert!(!line.settling && batch.is_empty() && line.in_hand.is_empty());
+        assert_eq!(line.line.len(), 3);
+
+        line.take_ready([6, 9], &mut batch).unwrap();
+        assert!(matches!(
+            &batch[..],
+            [Late::Run(a), Late::Write(32, ..), Late::Run(b)] if a.queue == COMPUTE && b.queue == GRAPHICS
+        ));
+        assert!(matches!(&line.in_hand[..], [(32, Written::Value(2), 8)]));
+        assert!(line.line.is_empty());
+    }
+
+    #[test]
+    fn relay_takes_trailing_writes_without_copying_the_whole_buffer() {
+        let mut line = Line::new();
+        line.line.push(Late::Write(64, Written::GpuTimestamp, 8, 0));
+        let mut batch = Vec::with_capacity(4);
+        let (queued, spare) = (line.line.as_ptr(), batch.as_ptr());
+        line.take_ready([0, 0], &mut batch).unwrap();
+        assert_eq!(batch.as_ptr(), queued);
+        assert_eq!(line.line.as_ptr(), spare);
+        assert!(line.line.is_empty());
+        assert!(matches!(&line.in_hand[..], [(64, Written::GpuTimestamp, 8)]));
+    }
+}
+
+#[cfg(test)]
 mod group_plan_tests {
     use super::*;
 
@@ -17088,7 +17203,21 @@ mod in_air_seqlock_tests {
 
 #[cfg(test)]
 mod prelude_sends_tests {
-    use super::prepend_batch;
+    use super::{prepend_batch, split_sends};
+
+    #[test]
+    fn early_signal_separates_uploads_from_the_first_graphics_group() {
+        assert!(split_sends(true, 2, 3, &[]));
+        assert!(split_sends(true, 2, 3, &[1, 3]));
+        assert!(!split_sends(false, 2, 3, &[1, 3]));
+    }
+
+    #[test]
+    fn early_signal_skips_empty_batches_and_existing_upload_boundaries() {
+        assert!(!split_sends(true, 0, 3, &[]));
+        assert!(!split_sends(true, 2, 0, &[]));
+        assert!(!split_sends(true, 2, 3, &[0, 0, 2]));
+    }
 
     #[test]
     fn prepend_batch_preserves_order_and_shifts_group_ends() {

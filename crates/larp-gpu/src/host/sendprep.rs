@@ -12,6 +12,8 @@
 //! splitting, or `report` to time proposed cuts in a single submission.
 //! `LARP_SEND_AS_PREPARED_PARTS` allows two or three groups. The default three
 //! target a quarter, a quarter and a half of the batch's preparation weight.
+//! Local default `LARP_SUBMIT_AHEAD_SEND_AS_PREPARED=1` applies the same
+//! policy on the submit-ahead worker before the first wait.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -173,65 +175,80 @@ struct Summary {
     title_writes: Vec<(usize, usize)>,
 }
 
-/// The summary of `hosts` (one title list's host lists). With `line` (the
-/// flights' writes in the air, joined, and by copy), what planning may take
-/// to the card is counted among the writes: copies that meet the flights'
-/// writes, and the bytes other copies' flights write under a refresh (a
-/// refresh followed by card copies closes them as that copy's writes).
-fn summary(hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) -> Summary {
+/// Accumulates one host list's deferred steps into `s`.
+fn accumulate_host(
+    s: &mut Summary,
+    h: &super::HostList,
+    line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
+) {
     use super::Step;
-    let mut s = Summary::default();
-    for h in hosts {
-        let d = h.deferred();
+    let d = h.deferred();
+    s.weight += 1;
+    for step in &d.copies {
         s.weight += 1;
-        for step in &d.copies {
-            s.weight += 1;
-            match step {
-                &Step::Copy(dst, src, len, _) => {
-                    s.weight += (len >> 16) as u64;
-                    s.reads.push((0, src, src + len, K_COPY));
-                    s.reads.push((0, dst, dst + len, K_COPY));
-                    s.title_writes.push((dst, dst + len));
-                    // A copy may move to the card when it meets a flight.
-                    s.writes.push((0, dst, dst + len));
-                }
-                &Step::Fill(_, src, len, _) => {
-                    s.weight += (len >> 16) as u64;
-                    s.reads.push((0, src, src + len, K_FILL));
-                }
-                &Step::HostRead(src, len, _) => s.reads.push((0, src, src + len, K_HOST)),
-                Step::Refresh(copy, address, len, _) | Step::Exact(copy, address, len, _) => {
-                    let (from, to) = (*address, *address + *len);
-                    let mine = std::sync::Arc::as_ptr(copy) as usize;
-                    s.reads.push((mine, from, to, K_REFRESH));
-                    if matches!(step, Step::Refresh(..))
-                        && let Some((w, by)) = line
-                        && super::touches_other(w, by, mine, from, to)
-                    {
-                        // This may update a GPU-visible copy during
-                        // preparation, ahead of every list in the group.
-                        s.title_writes.push((from, to));
-                        for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
-                            s.writes.push((o, a.max(from), b.min(to)));
-                        }
+        match step {
+            &Step::Copy(dst, src, len, _) => {
+                s.weight += (len >> 16) as u64;
+                s.reads.push((0, src, src + len, K_COPY));
+                s.reads.push((0, dst, dst + len, K_COPY));
+                s.title_writes.push((dst, dst + len));
+                // A copy may move to the card when it meets a flight.
+                s.writes.push((0, dst, dst + len));
+            }
+            &Step::Fill(_, src, len, _) => {
+                s.weight += (len >> 16) as u64;
+                s.reads.push((0, src, src + len, K_FILL));
+            }
+            &Step::HostRead(src, len, _) => s.reads.push((0, src, src + len, K_HOST)),
+            Step::Refresh(copy, address, len, _) | Step::Exact(copy, address, len, _) => {
+                let (from, to) = (*address, *address + *len);
+                let mine = std::sync::Arc::as_ptr(copy) as usize;
+                s.reads.push((mine, from, to, K_REFRESH));
+                if matches!(step, Step::Refresh(..))
+                    && let Some((w, by)) = line
+                    && super::touches_other(w, by, mine, from, to)
+                {
+                    // This may update a GPU-visible copy during
+                    // preparation, ahead of every list in the group.
+                    s.title_writes.push((from, to));
+                    for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
+                        s.writes.push((o, a.max(from), b.min(to)));
                     }
                 }
-                Step::GpuWrite(copy, address, len) => {
-                    s.writes.push((std::sync::Arc::as_ptr(copy) as usize, *address, *address + *len));
-                }
-                Step::Run(_) => s.run = true,
-                Step::Host(_) => {}
             }
-        }
-        s.writes.extend(d.writes.iter().map(|&(at, _, len)| (0, at, at.saturating_add(len))));
-        for &(_, at, [row, rows, pitch]) in d.backs.iter() {
-            if row > 0 && rows > 0 {
-                let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                s.writes.push((0, at, at.saturating_add(span)));
+            Step::GpuWrite(copy, address, len) => {
+                s.writes.push((std::sync::Arc::as_ptr(copy) as usize, *address, *address + *len));
             }
+            Step::Run(_) => s.run = true,
+            Step::Host(_) => {}
         }
     }
-    s
+    s.writes.extend(d.writes.iter().map(|&(at, _, len)| (0, at, at.saturating_add(len))));
+    for &(_, at, [row, rows, pitch]) in d.backs.iter() {
+        if row > 0 && rows > 0 {
+            let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+            s.writes.push((0, at, at.saturating_add(span)));
+        }
+    }
+}
+
+/// The summary of one title list's host lists and how many host lists it has,
+/// built in a single pass without allocating a `Vec<&HostList>`.
+fn summary_of_list(
+    list: This,
+    line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
+) -> (usize, Summary) {
+    let mut s = Summary::default();
+    let mut count = 0usize;
+    crate::list::for_each_host_list(list, |h| {
+        count += 1;
+        accumulate_host(&mut s, h, line);
+        true
+    });
+    // Keep setup syncs in the first group because they order the whole
+    // submission behind earlier work on the other queue.
+    s.run |= crate::list::has_setup_sync(list);
+    (count, s)
 }
 
 /// The prefix's writes and reads, joined, for the checks of what follows.
@@ -302,25 +319,20 @@ struct Plan {
 /// Fast zero-allocation lower-bound weight estimate for `lists` so small
 /// submissions (~85%+ of calls) skip `FastSet`, `line()` locking/cloning,
 /// and per-list `Summary` heap allocations completely.
-fn quick_weight(lists: &[This], threshold: u64) -> u64 {
+fn quick_weight<'a>(hosts: impl Iterator<Item = &'a super::HostList>, threshold: u64) -> u64 {
     use super::Step;
     let mut total = 0u64;
-    for &l in lists {
-        for h in crate::list::host_lists_of(l) {
-            let d = h.deferred();
-            total += 1 + d.copies.len() as u64;
-            if total >= threshold {
-                return total;
-            }
-            for step in &d.copies {
-                match step {
-                    &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) => {
-                        total += (len >> 16) as u64;
-                        if total >= threshold {
-                            return total;
-                        }
-                    }
-                    _ => {}
+    for h in hosts {
+        let d = h.deferred();
+        total += 1 + d.copies.len() as u64;
+        if total >= threshold {
+            return total;
+        }
+        for step in &d.copies {
+            if let &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) = step {
+                total += (len >> 16) as u64;
+                if total >= threshold {
+                    return total;
                 }
             }
         }
@@ -341,21 +353,50 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
         add(CUT_TWICE, 1);
         return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
     let (written, by_copy) = {
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
     };
-    let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
-        let mut summary = summary(hosts, Some((&written, &by_copy)));
-        // Keep setup syncs in the first group because they order the whole
-        // submission behind earlier work on the other queue.
-        summary.run |= crate::list::has_setup_sync(list);
-        summary
-    }).collect();
+    let mut counts = Vec::with_capacity(n);
+    let mut sums = Vec::with_capacity(n);
+    for &list in lists {
+        let (count, summary) = summary_of_list(list, Some((&written, &by_copy)));
+        counts.push(count);
+        sums.push(summary);
+    }
     let bounds = cut_bounds_with(&sums, parts(), threshold);
-    Plan { bounds, hosts: counts, summaries: sums }
+    Plan {
+        bounds,
+        hosts: counts,
+        summaries: sums,
+    }
+}
+
+fn plan_hosts<'a>(
+    hosts: impl Iterator<Item = (&'a [&'a super::HostList], bool)>,
+    threshold: u64,
+) -> Plan {
+    let (written, by_copy) = {
+        let line = super::line();
+        (line.written.clone(), line.by_copy.clone())
+    };
+    let (counts, sums): (Vec<_>, Vec<_>) = hosts
+        .map(|(hosts, setup)| {
+            let mut summary = Summary::default();
+            for h in hosts {
+                accumulate_host(&mut summary, h, Some((&written, &by_copy)));
+            }
+            // Setup syncs order the whole submission behind the other queue.
+            summary.run |= setup;
+            (hosts.len(), summary)
+        })
+        .unzip();
+    let bounds = cut_bounds_with(&sums, parts(), threshold);
+    Plan {
+        bounds,
+        hosts: counts,
+        summaries: sums,
+    }
 }
 
 #[cfg(test)]
@@ -370,6 +411,9 @@ fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize
         add(SMALL, 1);
         return vec![0, n];
     }
+    // Precompute the last list with `run == true` so CUT_RUN rejections skip
+    // building/sorting `prefix` completely.
+    let last_run = sums.iter().rposition(|s| s.run);
     let targets: Vec<u64> = (1..groups).map(|k| total >> (groups - k)).collect();
     let mut bounds = vec![0];
     let mut t = 0;
@@ -383,6 +427,14 @@ fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize
             break;
         }
         if weight < targets[t] {
+            continue;
+        }
+        if last_run.is_some_and(|r| r >= j) {
+            add(CUT_RUN, 1);
+            tries += 1;
+            if tries >= MAX_TRIES {
+                break;
+            }
             continue;
         }
         prefix.take(&sums[covered..j]);
@@ -423,8 +475,11 @@ struct Call {
     last_sent: Option<(usize, u64)>,
     /// Live: when each group was sent.
     sends: Vec<Instant>,
-    /// The submission under way: its start, and each run's preparation's end.
+    /// The submission under way: its start, and first/last run preparation end.
     begun: Option<Instant>,
+    first_prepared: Option<Instant>,
+    last_prepared: Option<Instant>,
+    /// Report only: every run's preparation end (stays empty in `LIVE` mode).
     prepared: Vec<Instant>,
 }
 
@@ -440,36 +495,116 @@ impl Drop for Clear {
     }
 }
 
-/// From `crate::queue`'s `submit_cut`, for the lists of a call that run at
-/// once, sent ahead ([`super::late`]): `false` with the switch off (the
-/// caller sends them as before), else they are sent here.
-pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool {
-    let m = mode();
-    if m == OFF {
-        return false;
+/// Save only title boundaries. The worker sees the detached recordings and
+/// the writes of earlier queued calls, which may not have been submitted yet.
+pub(crate) fn ahead_counts(lists: &[This]) -> Vec<usize> {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = ENABLED.get_or_init(|| {
+        crate::renderopt::local_default("LARP_SUBMIT_AHEAD_SEND_AS_PREPARED")
+    });
+    if !*enabled || lists.len() < 2 || mode() == OFF {
+        return Vec::new();
     }
+    lists
+        .iter()
+        .map(|&l| crate::list::host_lists_of(l).count())
+        .collect()
+}
+
+fn matches_detached(counts: &[usize], taken: usize, order: &[usize]) -> bool {
+    counts.len() >= 2
+        && !counts.contains(&0)
+        && counts.iter().sum::<usize>() == taken
+        && order.iter().copied().eq(0..taken)
+}
+
+fn take_group<T>(remaining: &mut std::vec::IntoIter<T>, counts: &[usize]) -> (Vec<T>, Vec<usize>) {
+    let count = counts.iter().sum();
+    let group = remaining.by_ref().take(count).collect();
+    (group, (0..count).collect())
+}
+
+pub(crate) fn execute_ahead(
+    host: &super::Host,
+    taken: Vec<crate::list::Detached>,
+    order: Vec<usize>,
+    counts: Vec<usize>,
+    queue: usize,
+) {
+    if !matches_detached(&counts, taken.len(), &order)
+        || !heavy(counts.len(), taken.iter().map(crate::list::Detached::host))
+    {
+        host.execute_late(taken, order, queue, [0; 2]);
+        return;
+    }
+    let planning = Instant::now();
+    let submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    let plan = {
+        let hosts: Vec<_> = taken.iter().map(crate::list::Detached::host).collect();
+        let mut rest = hosts.as_slice();
+        plan_hosts(
+            counts.iter().map(|&count| {
+                let (group, tail) = rest.split_at(count);
+                rest = tail;
+                (group, group[0].repeat().syncs)
+            }),
+            min_weight(),
+        )
+    };
+    add(PLAN_US, planning.elapsed().as_micros() as u64);
+    if plan.bounds.len() == 2 {
+        drop(host.execute_late_group(taken, order, queue, [0; 2], Some(submitted)));
+        return;
+    }
+    let mut remaining = taken.into_iter();
+    send(host, queue, submitted, plan, |range| {
+        take_group(&mut remaining, &counts[range])
+    });
+}
+
+fn heavy<'a>(lists: usize, hosts: impl Iterator<Item = &'a super::HostList>) -> bool {
     line_due();
     add(CALLS, 1);
-    if lists.len() < 2 {
+    let threshold = min_weight();
+    if lists < 2 || quick_weight(hosts, threshold) < threshold {
         add(SMALL, 1);
         return false;
     }
-    let threshold = min_weight();
-    if quick_weight(lists, threshold) < threshold {
-        add(SMALL, 1);
+    true
+}
+
+/// Returns false when the caller should submit the original batch.
+pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool {
+    let hosts = lists.iter().flat_map(|&l| crate::list::host_lists_of(l));
+    if mode() == OFF || !heavy(lists.len(), hosts) {
         return false;
     }
     let planning = Instant::now();
-    let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
-    let plan = plan_with(lists, threshold);
+    let submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    let plan = plan_with(lists, min_weight());
     add(PLAN_US, planning.elapsed().as_micros() as u64);
-    let groups = plan.bounds.len() - 1;
-    if groups == 1 {
+    if plan.bounds.len() == 2 {
         return false;
     }
+    send(host, queue, submitted, plan, |range| {
+        crate::list::detach(&lists[range])
+    });
+    true
+}
+
+fn send<'a>(
+    host: &'a super::Host,
+    queue: usize,
+    submitted: std::sync::MutexGuard<'a, [u64; 2]>,
+    plan: Plan,
+    mut detach: impl FnMut(std::ops::Range<usize>) -> (Vec<crate::list::Detached>, Vec<usize>),
+) {
+    let mut submitted = Some(submitted);
+    let m = mode();
+    let groups = plan.bounds.len() - 1;
     let _clear = Clear;
     if m == REPORT {
-        let (taken, order) = crate::list::detach(lists);
+        let (taken, order) = detach(0..plan.hosts.len());
         let mut run_ends = Vec::with_capacity(groups);
         let mut at = 0;
         for g in 0..groups {
@@ -487,6 +622,8 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
                     last_sent: None,
                     sends: Vec::new(),
                     begun: None,
+                    first_prepared: None,
+                    last_prepared: None,
                     prepared: Vec::new(),
                 })
             });
@@ -494,7 +631,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             add(UNMATCHED, 1);
         }
         drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
-        return true;
+        return;
     }
     CALL.with(|c| {
         *c.borrow_mut() = Some(Call {
@@ -506,6 +643,8 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             last_sent: None,
             sends: Vec::new(),
             begun: None,
+            first_prepared: None,
+            last_prepared: None,
             prepared: Vec::new(),
         })
     });
@@ -515,7 +654,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
                 call.group = g;
             }
         });
-        let (taken, order) = crate::list::detach(&lists[plan.bounds[g]..plan.bounds[g + 1]]);
+        let (taken, order) = detach(plan.bounds[g]..plan.bounds[g + 1]);
         submitted = host.execute_late_group(taken, order, queue, [0; 2], submitted);
     }
     drop(submitted);
@@ -528,7 +667,6 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         let advance: u64 = sends[..sends.len() - 1].iter().map(|&t| last.duration_since(t).as_micros() as u64).sum();
         add(ADVANCE_US, advance);
     }
-    true
 }
 
 /// `Host::submit`, on entry.
@@ -539,7 +677,11 @@ pub(super) fn begin() {
     CALL.with(|c| {
         if let Some(call) = c.borrow_mut().as_mut() {
             call.begun = Some(Instant::now());
-            call.prepared.clear();
+            call.first_prepared = None;
+            call.last_prepared = None;
+            if call.mode == REPORT {
+                call.prepared.clear();
+            }
         }
     });
 }
@@ -551,7 +693,14 @@ pub(super) fn prepared() {
     }
     CALL.with(|c| {
         if let Some(call) = c.borrow_mut().as_mut() {
-            call.prepared.push(Instant::now());
+            let now = Instant::now();
+            if call.first_prepared.is_none() {
+                call.first_prepared = Some(now);
+            }
+            call.last_prepared = Some(now);
+            if call.mode == REPORT {
+                call.prepared.push(now);
+            }
         }
     });
 }
@@ -585,8 +734,8 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         let Some(call) = c.as_mut() else { return };
         let now = Instant::now();
         if let Some(begun) = call.begun.take() {
-            let outside = match (call.prepared.first(), call.prepared.last()) {
-                (Some(&first), Some(&last)) => first.duration_since(begun) + now.duration_since(last),
+            let outside = match (call.first_prepared.take(), call.last_prepared.take()) {
+                (Some(first), Some(last)) => first.duration_since(begun) + now.duration_since(last),
                 _ => now.duration_since(begun),
             };
             add(SUBMITS, 1);
@@ -630,20 +779,34 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
             return;
         }
         // Check against this group's actual write ranges, including
-        // the card copies that preparation added.
+        // the card copies that preparation added, in a single sort/merge pass
+        // without allocating an intermediate `Vec`.
+        let group_summaries = &call.summaries[call.bounds[g]..end];
+        let extra = || {
+            back.iter()
+                .flat_map(|(s, r)| {
+                    let o = std::sync::Arc::as_ptr(s) as usize;
+                    r.iter().map(move |&(a, b)| (o, a, b))
+                })
+                .chain(backs.iter().map(|&(a, b)| (0, a, b)))
+                .chain(super::closed_in_line(closed))
+        };
         let mut p = Prefix::default();
-        p.take(&call.summaries[call.bounds[g]..end]);
-        let more: Vec<(usize, usize, usize)> = back
-            .iter()
-            .flat_map(|(s, r)| {
-                let o = std::sync::Arc::as_ptr(s) as usize;
-                r.iter().map(move |&(a, b)| (o, a, b))
-            })
-            .chain(backs.iter().map(|&(a, b)| (0, a, b)))
-            .chain(super::closed_in_line(closed))
-            .collect();
-        super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut p.by_copy, more);
+        super::join_ranges(
+            &mut p.written,
+            group_summaries
+                .iter()
+                .flat_map(|s| s.writes.iter().map(|&(_, a, b)| (a, b)))
+                .chain(extra().map(|(_, a, b)| (a, b))),
+        );
+        super::join_copy_ranges(
+            &mut p.by_copy,
+            group_summaries.iter().flat_map(|s| s.writes.iter().copied()).chain(extra()),
+        );
+        super::join_ranges(
+            &mut p.read,
+            group_summaries.iter().flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))),
+        );
         if let Some(why) = rest_reason(&p, rest) {
             add(DEP_UNSENT, 1);
             said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
@@ -719,6 +882,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ahead_rejects_repeated_missing_or_reordered_recordings() {
+        assert!(matches_detached(&[2, 1], 3, &[0, 1, 2]));
+        assert!(!matches_detached(&[], 3, &[0, 1, 2]));
+        assert!(!matches_detached(&[3], 3, &[0, 1, 2]));
+        assert!(!matches_detached(&[2, 1, 2], 3, &[0, 1, 2, 0, 1]));
+        assert!(!matches_detached(&[2, 1], 2, &[0, 1]));
+        assert!(!matches_detached(&[0, 1], 1, &[0]));
+        assert!(!matches_detached(&[2, 1], 3, &[0, 2, 1]));
+    }
+
+    #[test]
+    fn ahead_keeps_title_parts_together_and_rebases_each_group() {
+        let mut sums = [64, 64, 128].map(|weight| Summary {
+            weight,
+            ..Summary::default()
+        });
+        sums[1].run = true;
+        let bounds = cut_bounds(&sums, 3);
+        assert_eq!(bounds, [0, 2, 3]);
+        let counts = [2, 1, 2];
+        let mut remaining = vec![10, 11, 20, 30, 31].into_iter();
+        let groups: Vec<_> = bounds
+            .windows(2)
+            .map(|w| take_group(&mut remaining, &counts[w[0]..w[1]]))
+            .collect();
+        assert_eq!(groups[0], (vec![10, 11, 20], vec![0, 1, 2]));
+        assert_eq!(groups[1], (vec![30, 31], vec![0, 1]));
+        assert_eq!(remaining.len(), 0);
+    }
+
+    #[test]
     fn only_heavy_batches_are_split_at_title_list_boundaries() {
         let mut lists = [63, 64, 128].map(|weight| Summary { weight, ..Summary::default() });
         assert_eq!(cut_bounds(&lists, 3), [0, 3]);
@@ -751,6 +945,27 @@ mod tests {
         }
         let read = Summary { reads: vec![(1, 35, 45, K_REFRESH), (0, 40, 50, K_HOST)], ..Summary::default() };
         assert_eq!(rest_reason(&prefix, &[read]), None);
+    }
+
+    #[test]
+    fn cut_run_short_circuit_preserves_prefix_coverage_for_later_cuts() {
+        // List 0 writes [100, 120); list 1 has `run: true` (blocks cut at j=1);
+        // list 2 reads [105, 115) (must STILL be rejected against list 0 at j=2
+        // even though j=1 skipped `prefix.take`).
+        let blocked = [
+            Summary { weight: 100, writes: vec![(1, 100, 120)], ..Summary::default() },
+            Summary { weight: 100, run: true, ..Summary::default() },
+            Summary { weight: 100, reads: vec![(0, 105, 115, K_HOST)], ..Summary::default() },
+        ];
+        assert_eq!(cut_bounds(&blocked, 3), [0, 3]);
+
+        // Without the conflict in list 2, cutting at j=2 (after `last_run = 1`) succeeds.
+        let allowed = [
+            Summary { weight: 100, writes: vec![(1, 100, 120)], ..Summary::default() },
+            Summary { weight: 100, run: true, ..Summary::default() },
+            Summary { weight: 100, reads: vec![(0, 200, 220, K_HOST)], ..Summary::default() },
+        ];
+        assert_eq!(cut_bounds(&allowed, 3), [0, 2, 3]);
     }
 }
 

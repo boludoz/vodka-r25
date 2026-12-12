@@ -212,14 +212,42 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// earlier parts (cut at its value writes and waits), then its current
 /// one. For a submission that runs them at once, which takes only lists
 /// without waits.
-pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
+pub(crate) fn host_lists_of<'a>(this: This) -> impl Iterator<Item = &'a crate::host::HostList> {
+    // SAFETY: the submitter passes a closed title list or null.
+    let list = unsafe { this.cast::<List>().as_ref() };
+    list.into_iter().flat_map(|list| {
+        list.earlier
+            .iter()
+            .map(|p| &p.host)
+            .chain(list.host.as_ref())
+    })
+}
+
+/// Visits every host list a closed title list was recorded into, in order,
+/// without allocating a `Vec`. Stops early if `f` returns `false`; returns
+/// `false` if stopped early, `true` otherwise.
+#[inline]
+pub(crate) fn for_each_host_list(
+    this: This,
+    mut f: impl FnMut(&crate::host::HostList) -> bool,
+) -> bool {
     if this.is_null() {
-        return Vec::new();
+        return true;
     }
     // SAFETY: the title passes one of our lists, closed: nothing records
     // into it.
     let list = unsafe { &*this.cast::<List>() };
-    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
+    for part in &list.earlier {
+        if !f(&part.host) {
+            return false;
+        }
+    }
+    if let Some(host) = list.host.as_ref()
+        && !f(host)
+    {
+        return false;
+    }
+    true
 }
 
 /// Whether submission of this title list orders the whole batch behind
@@ -1044,6 +1072,32 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// One unordered access barrier on every resource stands for all the
+/// batch's unordered access barriers (R25.17). A title texture's barrier is
+/// recorded as one on every resource (`host_barrier`), so a batch over
+/// several textures, or one that also names a buffer (`UAV_BARRIER`), held
+/// that same barrier several times; named ones are kept once each.
+fn collapse_uav(host: &mut Vec<Barrier>) {
+    let global = host.iter().any(|b| b.kind == 2 && b.first.is_null());
+    let mut seen: smallvec::SmallVec<[This; 8]> = smallvec::SmallVec::new();
+    let mut global_kept = false;
+    host.retain(|b| {
+        if b.kind != 2 {
+            return true;
+        }
+        if global {
+            let keep = b.first.is_null() && !global_kept;
+            global_kept |= keep;
+            return keep;
+        }
+        if seen.contains(&b.first) {
+            return false;
+        }
+        seen.push(b.first);
+        true
+    });
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
@@ -1068,6 +1122,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
             }
+            collapse_uav(host);
             if !host.is_empty() {
                 list.note_gpu_work();
                 list.bump_indirect_epoch();
@@ -2969,3 +3024,36 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod collapse_uav_tests {
+    use super::{Barrier, UAV_BARRIER, collapse_uav};
+
+    fn named(at: usize) -> Barrier {
+        Barrier { first: at as super::This, ..UAV_BARRIER }
+    }
+
+    fn aliasing() -> Barrier {
+        Barrier { kind: 1, ..UAV_BARRIER }
+    }
+
+    #[test]
+    fn one_barrier_on_every_resource_stands_for_all_unordered_access_barriers() {
+        let mut host = vec![UAV_BARRIER, named(16), aliasing(), UAV_BARRIER, named(32), UAV_BARRIER];
+        collapse_uav(&mut host);
+        assert_eq!(host.len(), 2);
+        assert_eq!((host[0].kind, host[0].first.is_null()), (2, true));
+        assert_eq!(host[1].kind, 1, "aliasing barriers are kept");
+    }
+
+    #[test]
+    fn named_unordered_access_barriers_are_kept_once_each() {
+        let mut host = vec![named(16), named(32), named(16), aliasing()];
+        collapse_uav(&mut host);
+        let firsts: Vec<usize> = host.iter().map(|b| b.first as usize).collect();
+        assert_eq!(firsts, [16, 32, 0]);
+        let mut empty = Vec::new();
+        collapse_uav(&mut empty);
+        assert!(empty.is_empty());
+    }
+}

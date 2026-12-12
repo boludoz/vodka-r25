@@ -326,6 +326,16 @@ fn retired(name: &str) -> bool {
     RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
 }
 
+// VODKA 0.6.0 #663/#679: local lights can form bright rectangles in fog.
+// Match only the shipped DXBC digest so corrected replacements still load.
+const FROXEL_060: [u8; 16] = 0xf841c64fdb4002156186c9250adc2e2cu128.to_be_bytes();
+
+fn legacy_froxel(key: ReplacementKey, bytes: &[u8]) -> bool {
+    key == (ReplacementHash(0x6697dff15287e544), "compute")
+        && bytes.len() == 52896
+        && bytes[4..20] == FROXEL_060
+}
+
 fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
@@ -344,6 +354,10 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
         }
         match load(&path) {
             Ok((key, file)) => {
+                if legacy_froxel(key, &file.bytes) {
+                    tracing::info!(file = %path.display(), "R25.19: using translated volumetric lighting for VODKA #663");
+                    continue;
+                }
                 files.insert(key, file);
             }
             Err(why) => {
@@ -951,6 +965,18 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{ReplacementHash, key, retired};
+
+    #[test]
+    fn only_the_060_froxel_binary_falls_back() {
+        let key = (ReplacementHash(0x6697dff15287e544), "compute");
+        let mut bytes = vec![0; 52896];
+        bytes[4..20].copy_from_slice(&super::FROXEL_060);
+        assert!(super::legacy_froxel(key, &bytes));
+        assert!(!super::legacy_froxel((ReplacementHash(0xe71c92f2a86c8760), "compute"), &bytes));
+        assert!(!super::legacy_froxel(key, &[]));
+        bytes[4] ^= 1;
+        assert!(!super::legacy_froxel(key, &bytes));
+    }
 
     #[test]
     fn retired_replacements_match_whole_names_only() {

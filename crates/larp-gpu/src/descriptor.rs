@@ -692,10 +692,22 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The number of `shape` ([`Views::shape`]): from the thread's own list
-/// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
-/// only for a shape that has none yet.
-fn shape_number(shape: Shape) -> Option<u32> {
+/// Encode a normalized placed view. Only a miss in both shape caches
+/// needs the per-frame naming policy (VODKA #440).
+fn shape_words(shape: Shape, address: u64, view: &View) -> Option<[u32; 2]> {
+    let mip = crate::mips::is_handle(address);
+    if !mip && address >> PLACED_ADDRESS_BITS != 0 {
+        return None;
+    }
+    let encode = |number| {
+        if mip {
+            mip_words(number, address)
+        } else {
+            #[cfg(feature = "diagnostics")]
+            NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            placed_words(number, address)
+        }
+    };
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let h = shape_hash(&shape);
@@ -712,10 +724,10 @@ fn shape_number(shape: Shape) -> Option<u32> {
         }
         None
     });
-    if known.is_some() {
+    if let Some(number) = known {
         #[cfg(feature = "diagnostics")]
         had(0);
-        return known;
+        return Some(encode(number));
     }
     let n = match shape_indexed(&shape, h) {
         Ok(n) => {
@@ -724,6 +736,16 @@ fn shape_number(shape: Shape) -> Option<u32> {
             n
         }
         Err(_) => {
+            let resource = &shape.1;
+            if !mip && resource[0] == 1 && setnames::enabled() {
+                let len = (u64::from(resource[4]) | u64::from(resource[5]) << 32).max(1);
+                if crate::regions::in_graphics_heap(address as usize, address.saturating_add(len) as usize)
+                    && !setnames::recurring(h)
+                    && let Some(name) = setnames::name(view)
+                {
+                    return Some(placed_words(setnames::FRAMED_SHAPE, name));
+                }
+            }
             #[cfg(feature = "diagnostics")]
             had(2);
             VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
@@ -737,7 +759,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
         ways[1] = ways[0].take();
         ways[0] = Some(CachedShape { hash: h, number: n, shape });
     });
-    Some(n)
+    Some(encode(n))
 }
 
 /// Views named whole in their records since the start: constant buffer
@@ -961,31 +983,8 @@ fn words_for(mut view: View) -> [u32; 2] {
             *resource = crate::resource::placed_desc_key(resource);
             *desc = normalize_placed_desc(*unordered, desc);
             let (shape, address) = shape_of(*unordered, resource, desc);
-            if crate::mips::is_handle(address)
-                && let Some(shape) = shape_number(shape)
-            {
-                return mip_words(shape, address);
-            }
-            if address >> PLACED_ADDRESS_BITS == 0 {
-                if !crate::mips::is_handle(address)
-                    && resource[0] == 1
-                    && setnames::enabled()
-                {
-                    let len = (u64::from(resource[4]) | u64::from(resource[5]) << 32).max(1);
-                    let hash = shape_hash(&shape);
-                    if shape_indexed(&shape, hash).is_err()
-                        && crate::regions::in_graphics_heap(address as usize, address.saturating_add(len) as usize)
-                        && !setnames::recurring(hash)
-                        && let Some(name) = setnames::name(&view)
-                    {
-                        return placed_words(setnames::FRAMED_SHAPE, name);
-                    }
-                }
-                if let Some(shape) = shape_number(shape) {
-                    #[cfg(feature = "diagnostics")]
-                    NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return placed_words(shape, address);
-                }
+            if let Some(words) = shape_words(shape, address, &view) {
+                return words;
             }
         }
         _ => {}
@@ -2136,6 +2135,25 @@ mod placed_view_tests {
     }
 
     #[test]
+    fn cached_placed_shape_reuses_the_number_but_keeps_each_address() {
+        let mut resource = [0; 14];
+        resource[0] = 1;
+        resource[4] = 4096;
+        let mut desc = [0; 16];
+        desc[0] = 42;
+        desc[1] = 1;
+        desc[6] = 256;
+        desc[7] = 16;
+        desc[11] = 0x20;
+        for address in [0x1200, 0x2400, 0x1200] {
+            desc[10] = address;
+            let view = View::Placed(false, crate::resource::placed_desc_key(&resource), normalize_placed_desc(false, &desc));
+            let words = words_for(view.clone());
+            assert_eq!(view_at(words[0], words[1]), Some(view));
+        }
+    }
+
+    #[test]
     fn normalization_keeps_address_and_buffer_fields() {
         let mut desc = [u32::MAX; 16];
         desc[1] = 1;
@@ -2197,4 +2215,24 @@ mod placed_view_tests {
         assert_eq!(first[0], third[0]);
         assert_ne!(first[1], third[1]);
     }
+}
+
+/// Makes null every host slot, in every shader-visible heap, that still
+/// shows a host copy placed in one of `heaps` (by address,
+/// `crate::poolheap::heap_of`): heaps a frame reset left behind
+/// (`crate::poolheap::let_go`). How many slots.
+pub(crate) fn unmake_placed_in(heaps: &std::collections::HashSet<usize>) -> u32 {
+    if heaps.is_empty() {
+        return 0;
+    }
+    let shader_heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut n = 0;
+    for &(_, _, at) in shader_heaps.iter() {
+        // SAFETY: a heap is in the list until it is dropped, which takes the
+        // lock held here.
+        if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
+            n += host.unmake_placed_in(heaps);
+        }
+    }
+    n
 }
