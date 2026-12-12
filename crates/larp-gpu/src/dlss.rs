@@ -1723,6 +1723,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 &crate::dlssfg::Dispatched {
                     depth,
                     vectors,
+                    depth_state: 0,
+                    vectors_state: 0,
                     render,
                     upscale,
                     vectors_scale: scale,
@@ -1925,6 +1927,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 &crate::dlssfg::Dispatched {
                     depth: title_depth,
                     vectors: title_vectors,
+                    depth_state: 0,
+                    vectors_state: 0,
                     render,
                     upscale,
                     vectors_scale: scale,

@@ -1917,13 +1917,13 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 }
 
 /// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 32;
+const HELD_LATELY: usize = 256;
 /// Places of a list's `used_lately` texture-use fast cache.
 const USED_LATELY: usize = 8;
 
 #[inline(always)]
 fn held_lately_slot(copy: usize) -> usize {
-    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize
+    (((copy >> 6) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
 }
 
 #[inline(always)]
@@ -6967,7 +6967,7 @@ impl Host {
                 list7,
                 compute: is_compute,
                 deferred: Mutex::default(),
-                held_lately: Default::default(),
+                held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
                 used_lately_copy: Default::default(),
                 used_lately_wanted: Default::default(),
                 scratch: Mutex::default(),
@@ -11849,6 +11849,28 @@ impl HostList {
             std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
         });
         crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
+    }
+
+    /// Per-subresource host layouts of `copy` inside a title list for bracketing
+    /// an in-list layer copy-read (`larpcity/larp#5502`).
+    pub(crate) fn layouts_for_read_copy(
+        &self,
+        copy: &crate::resource::HostTexture,
+        fallback_layout: u32,
+    ) -> Vec<([u32; 6], u32)> {
+        let in_list: Vec<([u32; 6], u32)> = if self.has_dirty(DIRTY_ENTRIES) {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries
+                .iter()
+                .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
+                .map(|(_, sub, stated)| (*sub, *stated))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let needs_submitted = in_list.is_empty() || !(in_list[0].0[1] == 0 && in_list[0].0[0] == u32::MAX);
+        let submitted = if needs_submitted { copy.layouts() } else { Vec::new() };
+        crate::barriers::resolve_layouts_for_read_copy(copy.shape(), &submitted, &in_list, fallback_layout)
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)

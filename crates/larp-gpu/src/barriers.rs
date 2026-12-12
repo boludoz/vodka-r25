@@ -121,13 +121,20 @@ const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
 const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
+const LAYOUT_COMPUTE_COMMON: u32 = 24;
+const LAYOUT_COMPUTE_GENERIC_READ: u32 = 25;
+const LAYOUT_COMPUTE_UNORDERED_ACCESS: u32 = 26;
+const LAYOUT_COMPUTE_SHADER_RESOURCE: u32 = 27;
+const LAYOUT_COMPUTE_COPY_SOURCE: u32 = 28;
+const LAYOUT_COMPUTE_COPY_DEST: u32 = 29;
 const LAYOUT_DISPLAYED: u32 = 31;
 
 /// The sync bits the title's sync mapping gives (`gctx_state_code_to_barrier_sync`
@@ -237,16 +244,35 @@ pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 /// as written for the order between the host queues
 /// (`crate::host::HostList::stated`).
 fn written_layout(layout: u32) -> bool {
-    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
+    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23 | 26 | 29)
 }
 
-/// One side of a title texture entry on the host: the layout, access and
-/// sync of the title's `(layout, access, sync)` (the module's notes say why
-/// each). `depth_unordered`: the texture is a depth texture the title also
-/// asks unordered access for.
+/// Whether `layout` is a read-only (or common) host layout (`larpcity/larp#5502`).
+pub(crate) fn is_read_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_COMMON
+            | LAYOUT_GENERIC_READ
+            | LAYOUT_DEPTH_STENCIL_READ
+            | LAYOUT_SHADER_RESOURCE
+            | LAYOUT_COPY_SOURCE
+            | LAYOUT_RESOLVE_SOURCE
+            | LAYOUT_SHADING_RATE_SOURCE
+            | 18
+            | LAYOUT_DIRECT_GENERIC_READ
+            | LAYOUT_DIRECT_SHADER_RESOURCE
+            | 22
+            | LAYOUT_COMPUTE_COMMON
+            | LAYOUT_COMPUTE_GENERIC_READ
+            | LAYOUT_COMPUTE_SHADER_RESOURCE
+            | LAYOUT_COMPUTE_COPY_SOURCE
+    )
+}
+
+/// One side of a title texture entry on the host (`larpcity/larp#5502`):
+/// preserves `LAYOUT_SHADER_RESOURCE` and `LAYOUT_DIRECT_SHADER_RESOURCE` so
+/// GPU DCC/HTILE compression stays intact instead of forcing `GENERIC_READ` / `COPY_SOURCE`.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
-    // (ALL names every stage: no other bit goes with it. NONE goes with no
-    // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
     match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
@@ -257,14 +283,12 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
                 (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
             }
         }
-        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
-            let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
-            if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
-                (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
-            } else {
-                (layout, access, sync)
-            }
-        }
+        LAYOUT_COMPUTE_COMMON => (LAYOUT_COMMON, access, sync),
+        LAYOUT_COMPUTE_UNORDERED_ACCESS => (LAYOUT_UNORDERED_ACCESS, access, sync),
+        LAYOUT_COMPUTE_COPY_SOURCE => (LAYOUT_COPY_SOURCE, access, sync),
+        LAYOUT_COMPUTE_COPY_DEST => (LAYOUT_COPY_DEST, access, sync),
+        LAYOUT_COMPUTE_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, access, sync),
+        LAYOUT_COMPUTE_GENERIC_READ => (LAYOUT_GENERIC_READ, access, sync),
         _ => (layout, access, sync),
     }
 }
@@ -387,6 +411,115 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
+/// Pure subresource-layout resolver backing [`HostList::layouts_for_read_copy`] (`larpcity/larp#5502`).
+pub(crate) fn resolve_layouts_for_read_copy(
+    shape: [u32; 3],
+    submitted: &[([u32; 6], u32)],
+    in_list: &[([u32; 6], u32)],
+    fallback_layout: u32,
+) -> Vec<([u32; 6], u32)> {
+    let submitted_or_fallback = |l: u32| if is_read_layout(l) { l } else { fallback_layout };
+    if in_list.is_empty() {
+        if submitted.is_empty() {
+            return vec![(WHOLE, fallback_layout)];
+        }
+        return submitted.iter().map(|&(sub, l)| (sub, submitted_or_fallback(l))).collect();
+    }
+    let [mips, slices, planes] = shape;
+    let Some(total) = mips
+        .checked_mul(slices)
+        .and_then(|n| n.checked_mul(planes))
+        .map(|n| n as usize)
+    else {
+        return vec![(WHOLE, fallback_layout)];
+    };
+    let apply_sub = |each: &mut [u32], sub: [u32; 6], layout: u32| {
+        if sub[1] == 0 {
+            if let Some(slot) = each.get_mut(sub[0] as usize) {
+                *slot = layout;
+            }
+        } else {
+            let p_end = sub[4].saturating_add(sub[5]).min(planes);
+            let s_end = sub[2].saturating_add(sub[3]).min(slices);
+            let m_end = sub[0].saturating_add(sub[1]).min(mips);
+            for plane in sub[4]..p_end {
+                for slice in sub[2]..s_end {
+                    for mip in sub[0]..m_end {
+                        let idx = (mip + slice * mips + plane * mips * slices) as usize;
+                        if let Some(slot) = each.get_mut(idx) {
+                            *slot = layout;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let mut all: Option<u32> = None;
+    let mut each: Vec<u32> = Vec::new();
+    let starts_whole = in_list[0].0[1] == 0 && in_list[0].0[0] == u32::MAX;
+    if !starts_whole {
+        if submitted.len() == 1 && submitted[0].0 == WHOLE {
+            all = Some(submitted_or_fallback(submitted[0].1));
+        } else if !submitted.is_empty() {
+            each = vec![fallback_layout; total];
+            for &(sub, l) in submitted {
+                let seed = submitted_or_fallback(l);
+                if sub[1] == 0 && sub[0] == u32::MAX {
+                    each.fill(seed);
+                } else {
+                    apply_sub(&mut each, sub, seed);
+                }
+            }
+        }
+    }
+    for &(sub, layout) in in_list {
+        if sub[1] == 0 && sub[0] == u32::MAX {
+            all = Some(layout);
+            each.clear();
+            continue;
+        }
+        if each.is_empty() {
+            let base = all.unwrap_or(fallback_layout);
+            if base == layout {
+                continue;
+            }
+            each = vec![base; total];
+            all = None;
+        }
+        apply_sub(&mut each, sub, layout);
+    }
+    if !each.is_empty() {
+        each.into_iter().enumerate().map(|(i, l)| ([i as u32, 0, 0, 0, 0, 0], l)).collect()
+    } else {
+        vec![(WHOLE, all.unwrap_or(fallback_layout))]
+    }
+}
+
+/// Texture barriers bracketing an in-list layer copy-read (`larpcity/larp#5502`).
+pub(crate) fn bracket_in_list(
+    list: &HostList,
+    texture: &crate::resource::HostTexture,
+    fallback_layout: u32,
+    access: u32,
+) -> (Vec<Texture>, Vec<Texture>) {
+    if texture.rest().is_some() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut there = Vec::new();
+    let mut back = Vec::new();
+    for (sub, layout) in list.layouts_for_read_copy(texture, fallback_layout) {
+        if holds(layout, access) {
+            continue;
+        }
+        let [to, from] = around(&texture.texture, sub, layout, access);
+        there.push(to);
+        back.push(from);
+    }
+    #[cfg(feature = "diagnostics")]
+    stats::add(stats::BRACKETS, there.len() as u64);
+    (there, back)
+}
+
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
@@ -398,8 +531,11 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
     let resource = texture.as_raw();
-    // (UNDEFINED holds no access, and is left and entered with no sync.)
-    let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
+    let (sync, held) = match layout {
+        LAYOUT_UNDEFINED => (SYNC_NONE, ACCESS_NO_ACCESS),
+        LAYOUT_SHADER_RESOURCE | LAYOUT_DIRECT_SHADER_RESOURCE => (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE),
+        _ => (SYNC_ALL, ACCESS_COMMON),
+    };
     [
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
@@ -450,6 +586,7 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
         0x4 => LAYOUT_RENDER_TARGET,
         0x8 if !depth => LAYOUT_UNORDERED_ACCESS,
         0x10 => LAYOUT_DEPTH_STENCIL_WRITE,
+        0x40 | 0x80 | 0xc0 => LAYOUT_SHADER_RESOURCE,
         _ => return None,
     };
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
@@ -1693,8 +1830,8 @@ fn layout_holds(layout: u32) -> u32 {
         3 => 0x8,
         4 => 0x10 | 0x20,
         5 => 0x20,
-        // (GENERIC_READ on the host, [`side`].)
-        6 => SHADER | 0x800,
+        // SHADER_RESOURCE keeps DCC/HTILE intact; layer copies bracket explicitly.
+        6 => SHADER,
         7 => 0x800,
         8 => 0x400,
         9 => 0x2000,
