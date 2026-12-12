@@ -287,6 +287,41 @@ pub(crate) fn refused() {
 /// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
 const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
 
+/// Whether host resource `resource` was placed in a pool's heap ([`hold`]):
+/// its memory is other members' too, so what it held before the title took
+/// it into use again is not what it was left with.
+pub(crate) fn pooled(resource: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a plain query on a live object; no data is asked for, only its size.
+    let asked = unsafe { resource.GetPrivateData(&KEY, &mut size, None) };
+    held(&asked, size)
+}
+
+/// Whether a size query of private data ([`pooled`]) found some: the runtime
+/// answers it with S_OK and the size; an answer of DXGI_ERROR_MORE_DATA (the
+/// contract of a buffer too small) with a size is taken as found too, so the
+/// answer does not hang on which of the two a runtime gives.
+fn held(asked: &windows::core::Result<()>, size: u32) -> bool {
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_MORE_DATA;
+    size != 0 && asked.as_ref().map_or_else(|e| e.code() == DXGI_ERROR_MORE_DATA, |()| true)
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::held;
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND};
+
+    #[test]
+    fn found_by_either_answer_with_a_size() {
+        assert!(held(&Ok(()), 8));
+        assert!(held(&Err(DXGI_ERROR_MORE_DATA.into()), 8));
+        assert!(!held(&Ok(()), 0));
+        assert!(!held(&Err(DXGI_ERROR_MORE_DATA.into()), 0));
+        assert!(!held(&Err(DXGI_ERROR_NOT_FOUND.into()), 0));
+        assert!(!held(&Err(DXGI_ERROR_NOT_FOUND.into()), 8));
+    }
+}
+
 /// The heap `resource` holds ([`hold`]), as a raw pointer: a key only, not
 /// read through. `None` for a resource not placed in one of ours.
 pub(crate) fn heap_of(resource: &ID3D12Resource) -> Option<usize> {
@@ -344,7 +379,7 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     let range = crate::regions::pool_range_of(address)?;
-    if !crate::cardmem::share_pool() {
+    if !crate::cardmem::share_pool() && !crate::cardmem::may_share_by_need() {
         return None;
     }
     let placement = crate::regions::pool_placements();
@@ -376,8 +411,8 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
                 COUNT[BUSY].fetch_add(1, Relaxed);
                 return None;
             }
-            Err(Why::NoHeap) => {
-                COUNT[NO_HEAP].fetch_add(1, Relaxed);
+            Err(why @ (Why::NoHeap | Why::Room)) => {
+                COUNT[NO_HEAP].fetch_add(u64::from(matches!(why, Why::NoHeap)), Relaxed);
                 s.refused.push((range.0, range.1, placement));
                 return None;
             }
@@ -513,6 +548,8 @@ pub(crate) fn send(host: &crate::host::Host) {
 enum Why {
     Busy,
     NoHeap,
+    /// The card has room for a host copy each.
+    Room,
 }
 
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
@@ -616,6 +653,21 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             spans,
         });
     }
+    let own: u64 = ones.iter().map(|o| o.size).sum();
+    // The figure [`crate::cardmem::share_pool_of`] goes by, for every run:
+    // read once, so the line states the budget the decision was made on.
+    let budget = crate::cardmem::figures().map(|f| f.budget);
+    let said = format!(
+        "alias pool: {} members, {} MB with memory of their own each ({}% of the card's budget of {} MB)",
+        ones.len(),
+        own >> 20,
+        (u128::from(own) * 100).checked_div(u128::from(budget.unwrap_or(0))).unwrap_or(0),
+        budget.unwrap_or(0) >> 20,
+    );
+    let Some(why) = crate::cardmem::share_pool_of(own, budget) else {
+        tracing::info!("{said}: not shared, the card has room for it");
+        return Err(Why::Room);
+    };
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
         for &i in there {
@@ -819,21 +871,15 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
-    let own: u64 = ones.iter().map(|o| o.size).sum();
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
     // Once a layout (a few a run): at info, as the card memory summary.
     tracing::info!(
-        "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
-         own each, {} MB in {} heap(s) of {} (the title's pages: {} MB), members overlapping only where the title has \
-         them share a page",
+        "{said}: {:#x}+{:#x} shared in {} MB of {} heap(s) of {} (pages: {} MB), {why}",
         range.0,
         range.1 - range.0,
-        ones.len(),
-        members.range(range.0..range.1).count(),
-        own >> 20,
         held >> 20,
         heaps.len(),
         if tiled { "tiles" } else { "placed resources" },

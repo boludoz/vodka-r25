@@ -271,6 +271,8 @@ pub(crate) struct Host {
     adapter: Option<IDXGIAdapter3>,
     /// Use the unoptimized tiled-shadow shader on affected Blackwell drivers.
     shadow_od: bool,
+    /// Whether this device is a Unified Memory Architecture (APU / integrated GPU).
+    uma: bool,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1855,6 +1857,12 @@ fn only_gameplay_without_xess_fg_loads_streamline() {
     assert!(!HostUse::ShaderPreparation.needs_streamline(true));
 }
 
+/// Whether a host device has already been created and reports UMA (never
+/// initializes D3D12 prematurely).
+pub(crate) fn is_uma_if_ready() -> bool {
+    HOST.get().and_then(Option::as_ref).is_some_and(Host::is_uma)
+}
+
 /// Offline commands own their process. Select the same device before probing
 /// cache limits, without loading presentation plugins or their interposers.
 pub(crate) fn offline_host() -> Option<&'static Host> {
@@ -2190,6 +2198,11 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+        let uma = device
+            .CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut arch).cast(), size_of_val(&arch) as u32)
+            .is_ok()
+            && arch.UMA.as_bool();
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -2269,6 +2282,7 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             adapter,
             shadow_od,
+            uma,
         })
     }
 }
@@ -16179,6 +16193,19 @@ impl Host {
     /// (larpcity/larp#5693).
     pub(crate) fn is_amd(&self) -> bool {
         larp_shader::emit::host_is_amd()
+    }
+
+    /// Whether the host device reports a Unified Memory Architecture (APU / integrated GPU).
+    pub(crate) fn is_uma(&self) -> bool {
+        self.uma
+    }
+
+    /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
+    pub(crate) fn is_discrete_nvidia(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
     }
 
     /// The host adapter's dedicated video memory in bytes (its physical
