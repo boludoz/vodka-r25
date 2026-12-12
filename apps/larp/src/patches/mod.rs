@@ -4,11 +4,12 @@
 //! PE byte verification, and atomic patch+detour installation with rollback)
 //! here so individual patches stay focused on game logic.
 
+pub mod first_person;
 pub mod weather;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use larp_game::hooks::{Function, Load};
+use larp_game::hooks::{CallSite, Function, Load};
 
 pub fn parse_bool(value: Option<&str>, default: bool) -> bool {
     let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
@@ -167,6 +168,81 @@ pub fn first_mismatch(base: usize, sites: &[(&'static str, usize, &[u8])]) -> Op
 }
 
 pub type DetourSpec = (&'static str, Function, usize, &'static AtomicUsize);
+
+/// One atomic hook operation verified & installed by [`install_ops`].
+pub enum HookOp<'a> {
+    #[allow(dead_code)]
+    Patch(&'a str, Load),
+    Detour(&'a str, Function, usize, &'static AtomicUsize),
+    Call(&'a str, CallSite, usize),
+    Replace(&'a str, Function, usize),
+}
+
+/// Pre-flight verifies every op's expected bytes, applies all ops in order,
+/// and rolls back every earlier op in reverse on any failure.
+///
+/// # Safety
+/// `base` is the mapped title image before title threads start.
+pub unsafe fn install_ops(base: usize, ops: &[HookOp<'_>]) -> Result<usize, String> {
+    for op in ops {
+        let (name, rva, expected) = match op {
+            HookOp::Patch(n, p) => (*n, p.rva, p.old),
+            HookOp::Detour(n, f, _, _) | HookOp::Replace(n, f, _) => (*n, f.rva, f.entry),
+            HookOp::Call(n, c, _) => (*n, c.rva, c.bytes.as_slice()),
+        };
+        if !bytes_match(base, rva, expected) {
+            return Err(format!("{name} at title+{rva:#x} did not match expected bytes"));
+        }
+    }
+
+    let mut applied: Vec<(usize, &[u8], Option<&'static AtomicUsize>)> = Vec::with_capacity(ops.len());
+    for op in ops {
+        let (name, addr, orig, slot, res) = match op {
+            HookOp::Patch(n, p) => (
+                *n,
+                base + p.rva,
+                p.old,
+                None,
+                unsafe { larp_loader::patch(base + p.rva, p.old, p.new) }.map_err(|e| format!("{e:#}")),
+            ),
+            HookOp::Detour(n, f, hook, slot) => (
+                *n,
+                base + f.rva,
+                f.entry,
+                Some(*slot),
+                unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, *hook, slot) }
+                    .map_err(|e| format!("{e:#}")),
+            ),
+            HookOp::Call(n, c, hook) => (
+                *n,
+                base + c.rva,
+                c.bytes.as_slice(),
+                None,
+                unsafe { larp_loader::call_site(base + c.rva, &c.bytes, *hook) }.map_err(|e| format!("{e:#}")),
+            ),
+            HookOp::Replace(n, f, hook) => (
+                *n,
+                base + f.rva,
+                f.entry,
+                None,
+                unsafe { larp_loader::replace(base + f.rva, f.entry, *hook) }.map_err(|e| format!("{e:#}")),
+            ),
+        };
+        if let Err(e) = res {
+            for (at, orig_bytes, orig_slot) in applied.into_iter().rev() {
+                let mut cur = vec![0u8; orig_bytes.len()];
+                unsafe { core::ptr::copy_nonoverlapping(at as *const u8, cur.as_mut_ptr(), orig_bytes.len()) };
+                let _ = unsafe { larp_loader::patch(at, &cur, orig_bytes) };
+                if let Some(s) = orig_slot {
+                    s.store(0, Ordering::Release);
+                }
+            }
+            return Err(format!("{name} at {addr:#x} failed: {e}; rolled back all hooks"));
+        }
+        applied.push((addr, orig, slot));
+    }
+    Ok(applied.len())
+}
 
 /// Applies byte patches + detours atomically, rolling back every placed site on error.
 pub fn apply_atomic<FPatch, FDetour, FRestore>(

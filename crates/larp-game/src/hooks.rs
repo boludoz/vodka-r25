@@ -2095,10 +2095,36 @@ const HOOKS: &[Hooks] = &[Hooks {
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
     first_person: Some(FirstPerson {
-        // push r15, r14, rsi, rdi, rbx.
-        select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
-        view_state: 0x507_3C20,
-        view_mode_at: 0x98,
+        text_lookup: Function {
+            rva: 0x375_80d0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+            rip_relative: &[],
+        },
+        vis_check: Function {
+            rva: 0x23a_36d0,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28],
+            rip_relative: &[],
+        },
+        cond_attr_id_at: 0x98c_bba0,
+        input_call: CallSite { rva: 0x422_42de, bytes: [0xe8, 0xbd, 0x86, 0xf2, 0xfb] },
+        has_input_action: 0x014_c9a0,
+        cycle_call: CallSite { rva: 0x422_43d9, bytes: [0xe8, 0xe2, 0x01, 0x00, 0x00] },
+        cycle_view_mode: 0x422_45c0,
+        enforce_call: CallSite { rva: 0x422_4467, bytes: [0xe8, 0xb4, 0x01, 0x00, 0x00] },
+        enforce_restrictions: 0x422_4620,
+        set_view_mode: 0x571_1080,
+        is_hood_cam: Function {
+            rva: 0x510_c6b0,
+            entry: &[0x80, 0xb9, 0xdc, 0x00, 0x00, 0x00, 0x01],
+            rip_relative: &[],
+        },
+        attach_pos: Function {
+            rva: 0x427_e590,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0xc5, 0xf8, 0x57, 0xc0],
+            rip_relative: &[],
+        },
+        head_pos: 0x427_e850,
+        pitch_offset: 0x427_f050,
     }),
     // ja +326h becomes nops (fast mouse turns keep full motion vectors).
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
@@ -2271,25 +2297,25 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
 }];
 
-/// The title's first-person view, which no control of its reaches
-/// (`larp_hle::firstperson`). Seen working in this build on foot and in a
-/// car (2026-12-04, under another layer, from the same hook). What did not
-/// work there: asking for the camera's hash at the camera switch
-/// (title+0x1DBBD50) or holding the director's phone flags (+0xBEB to
-/// +0xBEE) leaves the camera at the hips; the class
-/// `camFirstPersonOrFreeCam` (factory title+0x3236360) ships no metadata.
+/// Native first-person view-mode cycle (`camViewModeManager`), driver
+/// head-bone vehicle attachment (`camFirstPersonPositionBehavior`), and
+/// pause-menu Camera settings unlock (PR #4181 / ReVIctory).
 #[derive(Debug, Clone, Copy)]
 pub struct FirstPerson {
-    /// The camera selector, on the title's camera thread: it picks the
-    /// first-person camera (metadata hash 0xE7F48565, the one the phone
-    /// uses in a car) when the title's own test (title+0xB79480) finds the
-    /// view mode 2. Its arguments are not known: the hook keeps every
-    /// register.
-    pub select: Function,
-    /// Offset in the image of the accessor (no arguments) of the object
-    /// that holds the view mode, a u32 at `view_mode_at` in it.
-    pub view_state: usize,
-    pub view_mode_at: usize,
+    pub text_lookup: Function,
+    pub vis_check: Function,
+    pub cond_attr_id_at: usize,
+    pub input_call: CallSite,
+    pub has_input_action: usize,
+    pub cycle_call: CallSite,
+    pub cycle_view_mode: usize,
+    pub enforce_call: CallSite,
+    pub enforce_restrictions: usize,
+    pub set_view_mode: usize,
+    pub is_hood_cam: Function,
+    pub attach_pos: Function,
+    pub head_pos: usize,
+    pub pitch_offset: usize,
 }
 
 /// Dynamic weather progression and seasonal schedule fixes (`apps/larp`
@@ -2568,6 +2594,23 @@ mod tests {
             assert_eq!(jmp + 5 + disp(c.upload.bytes, 8), PREFERRED + c.copy.rva as i64);
             let st = PREFERRED + c.store.rva as i64 + 22;
             assert_eq!(st + 8 + disp(c.store.bytes, 26), PREFERRED + c.block as i64 + 0x82C);
+        }
+    }
+
+    #[test]
+    fn first_person_call_sites_reach_their_targets() {
+        let target = |c: CallSite| {
+            let disp = i32::from_le_bytes([c.bytes[1], c.bytes[2], c.bytes[3], c.bytes[4]]);
+            (c.rva + 5).wrapping_add_signed(disp as isize)
+        };
+        for h in HOOKS {
+            let Some(fp) = h.first_person else { continue };
+            assert_eq!(fp.input_call.bytes[0], 0xE8);
+            assert_eq!(target(fp.input_call), fp.has_input_action);
+            assert_eq!(fp.cycle_call.bytes[0], 0xE8);
+            assert_eq!(target(fp.cycle_call), fp.cycle_view_mode);
+            assert_eq!(fp.enforce_call.bytes[0], 0xE8);
+            assert_eq!(target(fp.enforce_call), fp.enforce_restrictions);
         }
     }
 }
