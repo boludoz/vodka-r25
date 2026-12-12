@@ -57,6 +57,7 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_tight_alignment(heaps: *mut c_void) -> i32;
     // LarpCity PR #5691: heap compaction.
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
@@ -159,9 +160,12 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             };
             match made {
                 Ok(allocator) => {
+                    // SAFETY: `allocator.raw` was just created and lives for the process.
+                    let tight_alignment = unsafe { larp_d3d12ma_tight_alignment(allocator.raw) != 0 };
                     tracing::info!(
+                        tight_alignment,
                         "placed textures: host textures cut from D3D12 Memory Allocator's size-segregated pools \
-                         (top block {} MiB)",
+                         (top block {} MiB; LARP_TIGHT_ALIGNMENT=0 disables tight alignment)",
                         block >> 20
                     );
                     Some(allocator)

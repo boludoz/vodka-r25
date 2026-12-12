@@ -76,8 +76,10 @@ use windows::core::Interface;
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
-/// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
+/// How long a mapped chunk stands with no user before it is unmapped, in microseconds:
+/// 2 s normally, tightening to 250 ms once card VRAM passes its target (`cardmem::room() == 0`).
 const IDLE_US: u64 = 2_000_000;
+const IDLE_PRESSURE_US: u64 = 250_000;
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -440,6 +442,7 @@ struct Op {
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
+    let idle_us = if !crate::cardmem::may_grow(1) { IDLE_PRESSURE_US } else { IDLE_US };
     let urgent = URGENT.load(Ordering::Acquire);
     let now = if urgent {
         crate::host::now_us()
@@ -448,8 +451,9 @@ pub(crate) fn send(host: &crate::host::Host) {
         if next == u64::MAX {
             return;
         }
+        let due = next.saturating_sub(IDLE_US - idle_us);
         let now = crate::host::now_us();
-        if now < next {
+        if now < due {
             return;
         }
         now
@@ -481,7 +485,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_us > now {
                 break;
             }
             idle.pop_front();

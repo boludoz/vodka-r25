@@ -35,6 +35,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cstdlib>
 #include <mutex>
 #include <shared_mutex>
 #include <cstring>
@@ -115,6 +117,7 @@ static const size_t INFO_KEPT = 16384;
 
 struct Heaps {
     bool cache = false;
+    bool tight_alignment = false;
     std::shared_mutex infoLock;
     std::unordered_map<InfoKey, D3D12_RESOURCE_ALLOCATION_INFO, InfoKeyHash> infos;
     D3D12MA::Allocator* allocator;
@@ -235,6 +238,39 @@ static Piece* piece_of(ID3D12Resource* texture) {
     return static_cast<Piece*>(held);
 }
 
+// D3D12 Tight Alignment (`D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`, Agility SDK 1.616+).
+static constexpr D3D12_RESOURCE_FLAGS LARP_TIGHT_ALIGNMENT_FLAG =
+    static_cast<D3D12_RESOURCE_FLAGS>(0x400);
+static constexpr D3D12_FEATURE LARP_FEATURE_TIGHT_ALIGNMENT =
+    static_cast<D3D12_FEATURE>(54);
+
+struct LarpTightAlignmentFeature {
+    UINT32 SupportTier;
+};
+
+static bool tight_alignment_disabled_by_env() {
+    const char* v = std::getenv("LARP_TIGHT_ALIGNMENT");
+    if (!v) return false;
+    while (*v && std::isspace(static_cast<unsigned char>(*v))) ++v;
+    const char* end = v + std::strlen(v);
+    while (end > v && std::isspace(static_cast<unsigned char>(*(end - 1)))) --end;
+    const size_t len = static_cast<size_t>(end - v);
+    if (len == 0 || len > 5) return false;
+    char lower[6] = {};
+    for (size_t i = 0; i < len; ++i) {
+        lower[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(v[i])));
+    }
+    return std::strcmp(lower, "0") == 0 || std::strcmp(lower, "off") == 0 ||
+           std::strcmp(lower, "false") == 0 || std::strcmp(lower, "no") == 0;
+}
+
+static bool probe_tight_alignment(ID3D12Device* device) {
+    if (tight_alignment_disabled_by_env()) return false;
+    LarpTightAlignmentFeature feat = {};
+    const HRESULT hr = device->CheckFeatureSupport(LARP_FEATURE_TIGHT_ALIGNMENT, &feat, sizeof(feat));
+    return SUCCEEDED(hr) && feat.SupportTier >= 1;
+}
+
 // The allocator and its size-segregated pools of heaps.
 static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, UINT32 flags, Heaps** heaps) {
     D3D12MA::ALLOCATOR_DESC desc = {};
@@ -247,6 +283,7 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
     for (D3D12MA::Pool*& pool : made->pools) pool = nullptr;
     made->block = block;
     made->cache = (flags & LARP_D3D12MA_INFO_CACHE) != 0;
+    made->tight_alignment = probe_tight_alignment(device);
     D3D12MA::g_LarpTlsfNarrowSearch.store((flags & LARP_D3D12MA_NARROW_SEARCH) != 0, std::memory_order_relaxed);
     for (int i = 0; i < 5; ++i) made->sizes[i] = block_for_pool(block, i);
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
@@ -402,6 +439,30 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 // larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
 // 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
 // device said it places on 4 KiB and then does not is placed at the default alignment.
+static bool on_tight(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+                     D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_ALLOCATION_INFO* best) {
+    if (asked->Alignment != 0 || asked->SampleDesc.Count != 1 ||
+        asked->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+        (asked->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                         D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                         D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER)) != 0 ||
+        asked->Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE ||
+        asked->Layout == D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE)
+        return false;
+    D3D12_RESOURCE_DESC cand = *asked;
+    cand.Alignment = 0;
+    cand.Flags = static_cast<D3D12_RESOURCE_FLAGS>(cand.Flags | LARP_TIGHT_ALIGNMENT_FLAG);
+    const D3D12_RESOURCE_ALLOCATION_INFO tight = allocation_info(heaps, device, &cand);
+    if (tight.SizeInBytes != UINT64_MAX && tight.SizeInBytes > 0 && tight.SizeInBytes <= heaps->block &&
+        (tight.SizeInBytes % 4) == 0 && tight.Alignment > 0 &&
+        (tight.Alignment & (tight.Alignment - 1)) == 0 && tight.SizeInBytes < best->SizeInBytes) {
+        *desc = cand;
+        *best = tight;
+        return true;
+    }
+    return false;
+}
+
 static HRESULT texture_placed(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                               D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
                               UINT64* bytes, UINT32* how, UINT64* saved) {
@@ -409,17 +470,26 @@ static HRESULT texture_placed(Heaps* heaps, ID3D12Device* device, const D3D12_RE
     const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(heaps, device, &desc);
     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
-    if (on_4k(heaps, device, &desc, &info)) {
+    bool smaller = on_4k(heaps, device, &desc, &info);
+    if (heaps->tight_alignment && on_tight(heaps, device, asked, &desc, &info)) {
+        smaller = true;
+    }
+    if (smaller) {
+        const bool use_small_pool = info.Alignment < 65536 && info.SizeInBytes <= MEDIUM_MOST;
         *bytes = info.SizeInBytes;
-        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
+        if (SUCCEEDED(place(heaps, device, &desc, &info, use_small_pool, state, grow, texture, how))) {
             *how += 4;
             *saved = whole.SizeInBytes - info.SizeInBytes;
             return S_OK;
         }
-        desc.Alignment = 0;
+        desc = *asked;
     }
     *bytes = whole.SizeInBytes;
     return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
+}
+
+extern "C" BOOL larp_d3d12ma_tight_alignment(Heaps* heaps) {
+    return (heaps && heaps->tight_alignment) ? 1 : 0;
 }
 
 extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
