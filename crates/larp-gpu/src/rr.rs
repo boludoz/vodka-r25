@@ -19,8 +19,21 @@ use crate::host::HostList;
 pub const BUILT_IN: &str = "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss";
 
 const FFX_HDR: u32 = 1 << 0;
-const FRESH_FRAMES: u64 = 4;
 const GIVE_UP_AFTER: u64 = 30;
+
+// Tequila 94e3ef8 lets fades reuse guides for up to 600 frames. These
+// caches hold title addresses, not resource identities. Allow a tighter
+// window but never extend the existing four-frame lifetime.
+const MAX_FRESH_FRAMES: u64 = 4;
+
+fn guide_age_limit(value: &str) -> u64 {
+    value.trim().parse::<u64>().unwrap_or(MAX_FRESH_FRAMES).clamp(1, MAX_FRESH_FRAMES)
+}
+
+fn fresh_frames() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| guide_age_limit(&std::env::var("LARP_RR_FRESH_FRAMES").unwrap_or_default()))
+}
 
 /// Override from `settings.rs`: 0 = unset (use env), 1 = off, 2 = on.
 static ASKED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
@@ -51,7 +64,8 @@ pub fn nrd_status() -> String {
     if !ready() { return "On - waiting for DLSS RR".into(); }
     if NRD_ERROR.load(Relaxed) { return "On - shader unavailable, using normal RR".into(); }
     let last = NRD_LAST.load(Relaxed);
-    if last != 0 && fresh(crate::queue::presented() + 1, last) {
+    let now = crate::queue::presented() + 1;
+    if last != 0 && (now.saturating_sub(fresh_frames())..=now).contains(&last) {
         return format!("Active - REBLUR hit only ({} RR frames)", NRD_COUNT.load(Relaxed));
     }
     let count = NRD_COUNT.load(Relaxed);
@@ -410,17 +424,12 @@ fn hit_off() -> bool {
     turned_off(&OFF, "LARP_RR_HIT", Some("DARNER_RR_HIT"))
 }
 
-// Presentation numbers are a freshness check, not proof of GPU completion.
-fn fresh(now: u64, sampled: u64) -> bool {
-    now.checked_sub(sampled).is_some_and(|age| age <= FRESH_FRAMES)
-}
-
-fn view_at(now: u64) -> Option<(View, u64)> {
+fn view_at(fresh: &std::ops::RangeInclusive<u64>) -> Option<(View, u64)> {
     if camera_off() {
         return None;
     }
     let (mut v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
-    if !fresh(now, frame) {
+    if !fresh.contains(&frame) {
         return None;
     }
     if translation_off() {
@@ -462,10 +471,17 @@ pub(crate) fn creation_failed() {
     let _ = fallback("NGX could not create the Ray Reconstruction feature");
 }
 
+// The dispatch reset arrives after this frame's bindings. Keep them on
+// a camera cut, but discard every address before a target rebuild.
+pub(crate) fn reset_guides(keep_frame: Option<u64>) {
+    gbuffer::reset(keep_frame);
+    let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
+    let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
+}
+
 pub(crate) fn release_guides() {
     nrd_evaluated(false);
-    *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    reset_guides(None);
     convert::release_targets();
 }
 
@@ -560,11 +576,13 @@ pub(crate) fn gather(
     } else {
         return fallback(&format!("G-buffer {} not yet seen", gbuffer::pass_key(&map.pass)));
     };
-    if !fresh(now, bound.frame) {
-        return fallback(&format!("G-buffer {} not bound in the last {FRESH_FRAMES} frames", gbuffer::pass_key(&map.pass)));
+    let limit = fresh_frames();
+    let fresh = now.saturating_sub(limit)..=now;
+    if !fresh.contains(&bound.frame) {
+        return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
     }
     let mut held = Vec::new();
-    let camera = view_at(now);
+    let camera = view_at(&fresh);
     let mut reason = if !projection_valid { 1 } else if hit_off() { 2 }
         else if camera.is_none() { 3 } else { 4 };
     let mut hit_tex = None;
@@ -576,6 +594,7 @@ pub(crate) fn gather(
             reason = if sampled != frame { 5 } else if frame != bound.frame { 6 } else { 7 };
         }
         if let Some((res, frame)) = noted
+            && fresh.contains(&frame)
             && camera.is_some_and(|(_, sampled)| sampled == frame)
             && frame == bound.frame
             && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
@@ -722,11 +741,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn guide_age_rejects_future_and_expired_samples() {
-        assert!(fresh(12, 12));
-        assert!(fresh(12, 12 - FRESH_FRAMES));
-        assert!(!fresh(12, 11 - FRESH_FRAMES));
-        assert!(!fresh(12, 13));
+    fn fade_override_can_only_shorten_the_guide_lifetime() {
+        for value in ["", "invalid", "-1", "4", "30", "600"] {
+            assert_eq!(guide_age_limit(value), 4);
+        }
+        assert_eq!(guide_age_limit(" 2 "), 2);
+        assert_eq!(guide_age_limit("0"), 1);
     }
 
     #[test]
@@ -737,6 +757,19 @@ mod tests {
         assert_eq!((map.normals_kind, map.specular_kind, map.roughness), (Normals::Oct24, Specular::F0Squared, Roughness::Gloss(1)));
         assert!(map.converts());
         assert_eq!(map.roughness_slot(), 1);
+    }
+
+    #[test]
+    fn invalid_mapped_slots_are_rejected_including_optional_inputs() {
+        for (suffix, expected) in [
+            ("roughness:1", "roughness:1: null slot"),
+            ("roughness:3gloss", "roughness:3: slot past pass length 3"),
+            ("roughness:0a,specmv:1", "specmv:1: null slot"),
+            ("roughness:0a,specmv:3", "specmv:3: slot past pass length 3"),
+        ] {
+            let spec = format!("pass:10/_/28,albedo:2,specular:2,normals:0,{suffix}");
+            assert_eq!(Map::parse(&spec).unwrap_err(), expected);
+        }
     }
 
     #[test]

@@ -244,23 +244,14 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
-    // CS_RayPrePass_Opaque_SSR and CS_RayPrePass_Alpha, the screen-space reflections' ray
-    // pre-passes (car paint and glass, #2935). Both run in their stripped forms on a host of
-    // 32-lane waves ([`STRIPPED_GONE`]: 54 and 20 skips left out), and their masks came out in
-    // 4x4 stair-steps that showed as small square blocks in the reflections on paint and glass,
-    // with #3251's reciprocal fix in. Run as the console runs them, every skip kept and the two
-    // host waves exchanging, the squares were gone in every capture (RTX 4080, native Windows
-    // D3D12, 1968x1104 drawn, DLSS to 2560x1440); with both passes left out the squares went
-    // too and so did nearly every reflection, and with the ray-traced reflection traces left out
-    // instead the squares stayed. The idle-LDS-read rule they also carry still holds for the
-    // forms tried after this one.
+    // megafist-dragon, VODKA #468, via recompdev/tequila 94e3ef88.
+    (0x2620_6188_6907_2a85, Rule::WaveWide),
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
+    // CS_RayPrePass_Opaque_SSR, CS_RayPrePass_Alpha, CS_RayPrePass_Water (#2935 / vodka-rdna #39)
     (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
     (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
-    // CS_RayPrePass_Water: one 8x8 wave64. Preserve the console's branches
-    // and cross-half exchanges on wave32, as for opaque and alpha above.
     (0x049459e0c78e0d50, Rule::WaveWide),
-    // Preserve all console skips around exchanges on one-wave 8x8 groups.
-    // Retain existing LDS initialization fixes in code.rs.
+    // Preserve all console skips around exchanges on one-wave 8x8 groups (R25).
     (0x6871_d6e4_b3ac_9a10, Rule::WaveWide), // CS_TransmissionVolumetrics
     (0x5dc3_b259_8662_2949, Rule::WaveWide), // CS_TransmissionVolumetrics_Tiled
     (0x89ed_0b98_1f99_573c, Rule::WaveWide), // CS_ResolveVolumetrics

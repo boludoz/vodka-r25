@@ -4373,11 +4373,7 @@ void comp_main()
                     }
                     _17705 = _18925;
                 }
-                // (The ballot taken before the branch above, not a second WaveActiveBallot here: dxc -O3 moves a call
-                // placed here into both arms of that branch, where each arm's lanes ballot alone. The first lane is
-                // then missing from the others' count of lanes before them: the second lane's denoise record lands on
-                // the first's and the wave's last reserved record is never written. larpcity/larp #3958.)
-                uint4 _17706 = _17685;
+                uint4 _17706 = _17685; // larp#3958: reuse pre-branch ballot
                 uint _17707 = _17706.x;
                 uint _17709 = WaveReadLaneAt(_17705, firstbitlow(_17707));
                 uint _17718 = _17709 + countbits(_17707 & ((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)));
@@ -4424,11 +4420,7 @@ void comp_main()
                             }
                             _17768 = _18924;
                         }
-                        // (The ballot taken before the branch above, not a second WaveActiveBallot here: dxc -O3 moves a call
-                        // placed here into both arms of that branch, where each arm's lanes ballot alone. The first lane is
-                        // then missing from the others' count of lanes before them: the second lane's denoise record lands on
-                        // the first's and the wave's last reserved record is never written. larpcity/larp #3958.)
-                        uint4 _17769 = _17750;
+                        uint4 _17769 = _17750; // larp#3958: reuse pre-branch ballot
                         if (!_17723)
                         {
                             uint _17780 = min(asuint(asfloat(_54.Load<uint>((min((((_108 + 416u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u);

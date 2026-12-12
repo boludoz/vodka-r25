@@ -180,20 +180,30 @@ pub fn run(
             match selected {
                 SelectedPrompts::Auto => {
                     let at_start = if larp_hle::modules::gameinput::playstation::connected() {
-                        Style::PlayStation
+                        Some(Style::PlayStation)
                     } else if larp_hle::modules::gameinput::xinput_connected() {
-                        Style::Xbox
+                        None
                     } else if mnk::enabled() {
-                        Style::KeyCaps
+                        Some(Style::KeyCaps)
                     } else {
-                        Style::Xbox
+                        None
                     };
+                    let pick: larp_game::prompts::hook::Pick = Box::new(move || {
+                        use larp_hle::modules::gameinput::LastInput;
+                        match larp_hle::modules::gameinput::last_input() {
+                            None => at_start,
+                            Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
+                            Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
+                            Some(LastInput::Pad) => None,
+                        }
+                    });
                     // SAFETY: image is mapped and no title threads run yet.
                     match unsafe {
                         larp_game::prompts::hook::install(
                             &image,
                             b.key_prompts,
-                            larp_game::prompts::hook::Mode::Dynamic(at_start),
+                            vec![Style::KeyCaps, Style::PlayStation],
+                            pick,
                         )
                     } {
                         Ok(()) => println!("prompts        live auto (KBM / PlayStation / Xbox): hook placed"),
@@ -204,15 +214,11 @@ pub fn run(
                     let label = match style {
                         Style::PlayStation => "PlayStation symbols",
                         Style::KeyCaps => "Keyboard key caps",
-                        Style::Xbox => "Xbox symbols",
                     };
+                    let pick: larp_game::prompts::hook::Pick = Box::new(move || Some(style));
                     // SAFETY: image is mapped and no title threads run yet.
                     match unsafe {
-                        larp_game::prompts::hook::install(
-                            &image,
-                            b.key_prompts,
-                            larp_game::prompts::hook::Mode::Fixed(style),
-                        )
+                        larp_game::prompts::hook::install(&image, b.key_prompts, vec![style], pick)
                     } {
                         Ok(()) => println!("prompts        {label}: hook placed"),
                         Err(refused) => println!("prompts        {label}: {refused}"),
@@ -238,6 +244,13 @@ pub fn run(
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     larp_loader::report_crashes();
+    if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
+        if larp_loader::enable_parachute_guard(&hash, image.base()) {
+            tracing::info!("parachute mission guard enabled");
+        } else {
+            tracing::warn!("parachute mission guard unavailable for this title image");
+        }
+    }
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::modules::kernel::save_pipelines_on_console_close();
@@ -251,6 +264,9 @@ pub fn run(
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
+    crate::hooks::spatial_audio_init(&hash, image.base());
+    // SAFETY: the image matches the original hash and the title has not started.
+    unsafe { crate::hooks::audio_mix_unlock(&hash, image.base()) };
     crate::hooks::capacities(&hash, image.base());
     // SAFETY: this is the mapped image for this hash, before the title runs.
     unsafe { crate::hooks::range_allocator(&hash, image.base()) };
@@ -301,6 +317,9 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    // A direct entry-point return bypasses the CRT exit hook. Drain before
+    // the loader's atexit handler ends the other threads.
+    larp_hle::modules::lifecycle::drain_saves();
     println!("title exited with {code}");
     Ok(())
 }

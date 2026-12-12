@@ -54,9 +54,9 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// records after it, then a dword per triangle (the second header dword
 /// counts them), then 16-bit indices, which a block record places at up
 /// to 2 × 0x1FFFF bytes and a triangle's dword up to 254 bytes further.
-/// The end is taken from the block records (at most 4096 read); 0 if the
-/// header cannot be read. The bytes are read from the system copy of a
-/// piece's address.
+/// The end is taken from the block records (all of them read: #2282); 0
+/// if the header cannot be read. The bytes are read from the system copy
+/// of a piece's address.
 pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
@@ -65,17 +65,15 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
         return 0;
     };
     let blocks = u64::from(d0 & 0x1FFFF);
-    let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
-    let read_records = !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records);
-    packed_indices_len(d0, d1, if read_records { &records } else { &[] })
+    let mut records = vec![0u8; (blocks * 16) as usize];
+    if !records.is_empty() && !crate::host::read_into((ib + 12) as *const u8, &mut records) {
+        records.clear();
+    }
+    packed_indices_len(d0, d1, &records)
 }
 
-/// The header and block-record arithmetic of [`packed_indices`], pure: the
-/// length of a packed index buffer with header dwords `d0`, `d1` and its
-/// block records read (empty where they could not be read, in which case —
-/// with blocks or triangle dwords present — the furthest placement is the
-/// format's maximum, keeping the old bound `DECODE` reads within; with
-/// neither there are no records and nothing is placed furthest).
+/// [`packed_indices`]'s arithmetic, for header dwords `d0`, `d1` and the
+/// block records read (none: there are none or they could not be read).
 fn packed_indices_len(d0: u32, d1: u32, records: &[u8]) -> u64 {
     let blocks = u64::from(d0 & 0x1FFFF);
     let triangles = 12 + 16 * blocks;
@@ -406,5 +404,40 @@ mod tests {
         assert_eq!(packed_indices_len(1, 0, &[]), expected);
         let expected = 12 + 4 * 5 + 2 * 0x1FFFF + 256 + 4;
         assert_eq!(packed_indices_len(0, 5, &[]), expected);
+    }
+
+    fn record(x: u32, y: u32) -> [u8; 16] {
+        let mut r = [0u8; 16];
+        r[0..4].copy_from_slice(&x.to_le_bytes());
+        r[4..8].copy_from_slice(&y.to_le_bytes());
+        r
+    }
+
+    #[test]
+    fn packed_indices_len_preserved_within_old_cap() {
+        let (blocks, d1) = (100u32, 50u32);
+        let mut records = Vec::new();
+        for i in 0..blocks {
+            records.extend_from_slice(&record(0, if i == 30 { 0x1234 } else { 0 }));
+        }
+        let expected = 12 + 16 * u64::from(blocks) + 4 * u64::from(d1) + 2 * 0x1234 + 256 + 4;
+        assert_eq!(packed_indices_len(blocks, d1, &records), expected);
+    }
+
+    #[test]
+    fn packed_indices_len_scans_past_4096_records() {
+        let (blocks, d1) = (5000u32, 10000u32);
+        let mut records = Vec::new();
+        for i in 0..blocks {
+            records.extend_from_slice(&record(0, if i == 4500 { 0xFFFF } else { 0 }));
+        }
+        let expected = 12 + 16 * u64::from(blocks) + 4 * u64::from(d1) + 2 * 0xFFFF + 256 + 4;
+        assert_eq!(expected, 251342);
+        assert_eq!(packed_indices_len(blocks, d1, &records), expected);
+    }
+
+    #[test]
+    fn packed_indices_len_falls_back_without_records() {
+        assert_eq!(packed_indices_len(3, 2, &[]), 12 + 16 * 3 + 4 * 2 + 2 * 0x1FFFF + 256 + 4);
     }
 }

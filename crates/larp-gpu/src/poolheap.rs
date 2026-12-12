@@ -647,44 +647,37 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         }
         total
     };
-    let mut isolate_tiled: Vec<usize> = Vec::new();
+    let mut isolated = 0usize;
     for i in 0..ones.len() {
         for j in (i + 1)..ones.len() {
             if !shares[i][j] {
                 continue;
             }
+            let (a, b) = (&ones[i], &ones[j]);
             let conflict = if tiled {
-                let common = common_bytes(&ones[i], &ones[j]);
-                incompatible_tiled_2d_pair((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common)
-            } else if is_shoreline_float_pair(&ones[i].desc, &ones[j].desc) {
-                let common = common_bytes(&ones[i], &ones[j]);
-                incompatible_float_alias((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common)
+                incompatible_tiled_2d_pair((&a.desc, a.bytes), (&b.desc, b.bytes), || common_bytes(a, b))
             } else {
-                false
+                is_shoreline_float_pair(&a.desc, &b.desc)
+                    && incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common_bytes(a, b))
             };
-            if conflict {
-                shares[i][j] = false;
-                shares[j][i] = false;
-                if tiled {
-                    // Detach the smaller member from shared guest page indices so
-                    // `tile_layout` allocates tiles using `shares` and never maps
-                    // it onto any tile occupied by its incompatible partner.
-                    let smaller = if ones[i].size <= ones[j].size { i } else { j };
-                    if !isolate_tiled.contains(&smaller) {
-                        isolate_tiled.push(smaller);
-                    }
+            if !conflict {
+                continue;
+            }
+            shares[i][j] = false;
+            shares[j][i] = false;
+            if tiled {
+                // Detach the smaller partner from the shared page indices.
+                // Later comparisons use spans, so we can clear its pages once here.
+                let smaller = if a.size <= b.size { i } else { j };
+                if !pages_of[smaller].is_empty() {
+                    pages_of[smaller].clear();
+                    isolated += 1;
                 }
             }
         }
     }
-    if tiled && !isolate_tiled.is_empty() {
-        tracing::info!(
-            isolated = isolate_tiled.len(),
-            "alias pool: isolated partially-overlapping cross-format 2D RT/UAV textures in tiled heap"
-        );
-    }
-    for i in isolate_tiled {
-        pages_of[i].clear();
+    if isolated != 0 {
+        tracing::info!(isolated, "alias pool: separated partially overlapping HDR textures in the tiled heap");
     }
     let common: Vec<Vec<u64>> = if limit_overlap {
         let mut on_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
@@ -1139,14 +1132,13 @@ fn incompatible_float_alias(
     is_shoreline_float_pair(a, b)
 }
 
-/// In tiled mode, two partially-overlapping 2D textures with different DXGI
-/// formats where at least one is a multi-channel HDR float RT/UAV have
-/// incompatible opaque 64 KiB tile layouts on NVIDIA D3D12 (producing bright
-/// RGB/neon fringes when foreign bytes are sampled as HDR floats).
+/// Cross-format HDR writes through partially shared tiles can leave bright
+/// fringes on foliage and water (#729, adwen-007). Check the descriptors
+/// before walking the page spans. Only equal-sized allocations can fully overlap.
 fn incompatible_tiled_2d_pair(
     (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
     (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
-    common: u64,
+    common: impl FnOnce() -> u64,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
@@ -1155,9 +1147,6 @@ fn incompatible_tiled_2d_pair(
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
     };
-    if common >= bytes_a && common >= bytes_b {
-        return false;
-    }
     if a.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || b.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
         return false;
     }
@@ -1174,7 +1163,7 @@ fn incompatible_tiled_2d_pair(
                     | DXGI_FORMAT_R32G32B32A32_FLOAT
             )
     };
-    is_hdr_float_rw(a) || is_hdr_float_rw(b)
+    is_hdr_float_rw(a) && is_hdr_float_rw(b) && (bytes_a != bytes_b || common() < bytes_a)
 }
 
 /// Maximum host byte overlap allowed between two alias-pool members that share `common`
@@ -1248,6 +1237,8 @@ mod overlap_tests {
         assert!(incompatible_float_alias((&storage, full), (&target, part), part));
         assert!(incompatible_float_alias((&target, part), (&storage, full), part));
         assert!(!incompatible_float_alias((&storage, full), (&target, full), full));
+        assert!(incompatible_tiled_2d_pair((&storage, full), (&target, part), || part));
+        assert!(!incompatible_tiled_2d_pair((&storage, full), (&target, full), || full));
         let mask = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UNORM, ..target };
         assert!(!incompatible_float_alias((&storage, full), (&mask, part), part));
         let sampled = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..target };
@@ -1264,21 +1255,34 @@ mod overlap_tests {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
             ..Default::default()
         };
-        let r8 = D3D12_RESOURCE_DESC {
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        let hdr11 = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..hdr16
+        };
+        let hdr32 = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..hdr16
         };
         let full = 4 << 20;
         let part = 1 << 20;
-        assert!(incompatible_tiled_2d_pair((&hdr16, full), (&r8, part), part));
-        assert!(incompatible_tiled_2d_pair((&r8, part), (&hdr16, full), part));
+        assert!(incompatible_tiled_2d_pair((&hdr16, full), (&hdr11, part), || panic!("unequal sizes")));
+        assert!(incompatible_tiled_2d_pair((&hdr11, part), (&hdr16, full), || part));
+        assert!(incompatible_tiled_2d_pair((&hdr32, full), (&hdr16, part), || part));
+        assert!(incompatible_tiled_2d_pair((&hdr32, full), (&hdr11, full), || part));
         // Full overlap or same-format pairs are still allowed to share tiles.
-        assert!(!incompatible_tiled_2d_pair((&hdr16, full), (&r8, full), full));
-        assert!(!incompatible_tiled_2d_pair((&hdr16, full), (&hdr16, part), part));
-        // Non-HDR pairs are untouched.
-        let r16 = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16_UNORM, ..r8 };
-        assert!(!incompatible_tiled_2d_pair((&r8, full), (&r16, part), part));
+        assert!(!incompatible_tiled_2d_pair((&hdr16, full), (&hdr11, full), || full));
+        assert!(!incompatible_tiled_2d_pair((&hdr16, full), (&hdr16, part), || part));
+        // HDR paired with non-HDR UNORM stays shared to keep the tiled heap compact.
+        let r8 = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ..hdr11 };
+        let sampled = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..hdr11 };
+        let volume = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..hdr11 };
+        for other in [r8, sampled, volume] {
+            assert!(!incompatible_tiled_2d_pair((&hdr16, full), (&other, full), || panic!("unneeded page scan")));
+        }
+        // Placed heaps retain the narrower shoreline rule.
+        assert!(!incompatible_float_alias((&hdr16, full), (&hdr11, part), part));
     }
 
     #[test]

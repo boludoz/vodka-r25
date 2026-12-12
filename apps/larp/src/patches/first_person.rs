@@ -357,6 +357,8 @@ pub fn install(blake3_hex: &str, base: usize) {
             ADDR_FP_HEAD_POS.store(base + fp.head_pos, Ordering::Release);
             ADDR_FP_PITCH_OFFSET.store(base + fp.pitch_offset, Ordering::Release);
             tracing::info!("first_person: installed {n}/7 hooks (view cycle, head-bone vehicle cam, camera menu)");
+            // SAFETY: same idle, hash-identified image as the hooks above.
+            unsafe { crate::first_person_fov::install(blake3_hex, base) };
         }
         Err(why) => tracing::warn!("first_person: install failed: {why}"),
     }
