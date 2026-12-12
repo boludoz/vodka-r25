@@ -122,6 +122,7 @@ pub(super) struct Menu {
     held: u32,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
+    next_status: Option<Instant>,
     /// Closed, and the title gets nothing until all is let go.
     swallow: bool,
     /// A line for the next panel (status / feedback note).
@@ -288,11 +289,29 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         _ => {}
     }
     if act != 0 {
+        s.menu.next_status = None;
         act_on(s, act);
         if s.menu.open {
             show(s);
         }
+    } else if status_due(&mut s.menu, now) {
+        // The initial panel is painted before the first evaluation after a toggle.
+        // Refresh the live status even when the user is not pressing a key.
+        let list = on_page(s, s.menu.page);
+        if let Some(&index) = list.get(s.menu.cursor[s.menu.page])
+            && matches!(s.opts[index].def.target, Target::NrdHit | Target::RayReconstruction)
+        {
+            show(s);
+        }
     }
+    true
+}
+
+fn status_due(menu: &mut Menu, now: Instant) -> bool {
+    if !menu.open || menu.page != 0 || menu.next_status.is_some_and(|t| now < t) {
+        return false;
+    }
+    menu.next_status = Some(now + Duration::from_millis(250));
     true
 }
 
@@ -968,6 +987,19 @@ fn show(s: &State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_status_refreshes_without_input_only_on_open_picture_page() {
+        let mut menu = Menu::default();
+        let t = Instant::now();
+        assert!(!status_due(&mut menu, t));
+        menu.open = true;
+        assert!(status_due(&mut menu, t));
+        assert!(!status_due(&mut menu, t + Duration::from_millis(249)));
+        assert!(status_due(&mut menu, t + Duration::from_millis(250)));
+        menu.page = CONTROLS_PAGE;
+        assert!(!status_due(&mut menu, t + Duration::from_secs(1)));
+    }
 
     /// The screen effects' help texts carry their warnings: each is shown whole in the
     /// panel's rows for it, and each label fits before the value's column.

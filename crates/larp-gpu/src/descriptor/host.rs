@@ -4242,3 +4242,42 @@ mod tests {
         assert_eq!(s.take(1), None);
     }
 }
+
+impl HostHeap {
+    /// Makes every title slot that still shows a host copy placed in one of
+    /// `heaps` (`crate::descriptor::unmake_placed_in`) a neutral or null
+    /// view, as [`HostHeap::unmake`] does, and lets the copy go. How many.
+    pub(crate) fn unmake_placed_in(&self, heaps: &std::collections::HashSet<usize>) -> u32 {
+        let shows = |index: u32| {
+            self.kept.get(index as usize).is_some_and(|k| {
+                k.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(crate::poolheap::heap_of)
+                    .is_some_and(|heap| heaps.contains(&heap))
+            })
+        };
+        let mut n = 0;
+        for index in 0..self.count {
+            if !shows(index) {
+                continue;
+            }
+            // As every making: the record's lock over the judgement and the
+            // change, and the slot looked at again under it.
+            let mut made = self.made.lock(index);
+            if !shows(index) {
+                continue;
+            }
+            if made.get() == 0 {
+                // Made from no record, and still holding: a plain null.
+                null_view(self.cpu(index));
+                self.set_shift(index, 0);
+                self.keep(index, None);
+            } else {
+                self.unmake(&mut made, index);
+            }
+            n += 1;
+        }
+        n
+    }
+}

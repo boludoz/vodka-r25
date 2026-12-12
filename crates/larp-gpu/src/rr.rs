@@ -26,12 +26,57 @@ const GIVE_UP_AFTER: u64 = 30;
 static ASKED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 static FAILED_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
+static NRD: AtomicBool = AtomicBool::new(false);
+static NRD_LAST: AtomicU64 = AtomicU64::new(0);
+static NRD_COUNT: AtomicU64 = AtomicU64::new(0);
+static NRD_REASON: AtomicU8 = AtomicU8::new(0);
+const REASONS: [&str; 12] = [
+    "next RR frame", "camera projection", "hit guide disabled", "camera",
+    "t331 not captured", "camera / t331 frame mismatch", "G-buffer frame mismatch",
+    "t331 resource or format", "need 2:1 hit resolution", "specular motion takes priority",
+    "depth or G-buffer layout", "RR evaluation",
+];
+static NRD_ERROR: AtomicBool = AtomicBool::new(false);
+
+pub fn nrd_ask(on: bool) {
+    if NRD.swap(on, Relaxed) != on {
+        NRD_LAST.store(0, Relaxed);
+        NRD_REASON.store(0, Relaxed);
+        NRD_COUNT.store(0, Relaxed);
+    }
+}
+
+pub fn nrd_status() -> String {
+    if !NRD.load(Relaxed) { return "Off".into(); }
+    if !ready() { return "On - waiting for DLSS RR".into(); }
+    if NRD_ERROR.load(Relaxed) { return "On - shader unavailable, using normal RR".into(); }
+    let last = NRD_LAST.load(Relaxed);
+    if last != 0 && fresh(crate::queue::presented() + 1, last) {
+        return format!("Active - REBLUR hit only ({} RR frames)", NRD_COUNT.load(Relaxed));
+    }
+    let count = NRD_COUNT.load(Relaxed);
+    let why = if LAST_TAKEN.load(Relaxed) == 1 { "DLSS SR fallback" }
+        else { REASONS[usize::from(NRD_REASON.load(Relaxed))] };
+    format!("On - waiting: {why} ({count} used)")
+}
+
+pub(crate) fn nrd_evaluated(applied: bool) {
+    if applied && NRD.load(Relaxed) {
+        NRD_LAST.store(crate::queue::presented() + 1, Relaxed);
+        if NRD_COUNT.fetch_add(1, Relaxed) == 0 {
+            tracing::info!("R25.26 NRD hit reconstruction: REBLUR 3x3 guide accepted by DLSS RR");
+        }
+    } else {
+        NRD_LAST.store(0, Relaxed);
+    }
+}
+
 static USED: AtomicU64 = AtomicU64::new(0);
 static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
-static VIEW: Mutex<Option<View>> = Mutex::new(None);
+static VIEW: Mutex<Option<(View, u64)>> = Mutex::new(None);
 
 fn env_flag(name: &str) -> Option<bool> {
     let v = std::env::var(name).ok()?;
@@ -230,15 +275,15 @@ impl Map {
         Ok(map)
     }
 
-    pub(crate) fn slots(&self) -> Vec<(&'static str, usize)> {
-        let mut slots = vec![("albedo", self.albedo), ("specular", self.specular), ("normals", self.normals)];
-        if let Roughness::Slot(s) | Roughness::Gloss(s) = self.roughness {
-            slots.push(("roughness", s));
-        }
-        if let Some(s) = self.specular_motion {
-            slots.push(("specmv", s));
-        }
-        slots
+    fn slots(&self) -> impl Iterator<Item = (&'static str, usize)> {
+        let roughness = match self.roughness {
+            Roughness::Packed => None,
+            Roughness::Slot(s) | Roughness::Gloss(s) => Some(("roughness", s)),
+        };
+        [("albedo", self.albedo), ("specular", self.specular), ("normals", self.normals)]
+            .into_iter()
+            .chain(roughness)
+            .chain(self.specular_motion.map(|s| ("specmv", s)))
     }
 
     fn roughness_slot(&self) -> usize {
@@ -262,7 +307,7 @@ impl Map {
     }
 }
 
-pub(crate) fn map() -> Option<Result<&'static Map, String>> {
+fn map() -> Option<Result<&'static Map, &'static str>> {
     static MAP: OnceLock<Option<Result<Map, String>>> = OnceLock::new();
     MAP.get_or_init(|| {
         let raw = std::env::var("LARP_RR_GBUFFER")
@@ -276,7 +321,7 @@ pub(crate) fn map() -> Option<Result<&'static Map, String>> {
         }
     })
     .as_ref()
-    .map(|r| r.as_ref().map_err(Clone::clone))
+    .map(|r| r.as_ref().map_err(String::as_str))
 }
 
 fn srgb(format: u32) -> bool {
@@ -323,6 +368,9 @@ impl View {
             world_to_view[3][j] = -(position[0] * rotation[0][j] + position[1] * rotation[1][j] + position[2] * rotation[2][j]);
         }
         world_to_view[3][3] = 1.0;
+        if !world_to_view.iter().chain(&inverse).flatten().all(|x| x.is_finite()) {
+            return None;
+        }
         Some(View { world_to_view, view_to_world: inverse, position, scale })
     }
 }
@@ -333,7 +381,7 @@ pub(crate) fn note_view(words: &[u32]) {
         if !SAID.swap(true, Relaxed) {
             tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: captured camera view");
         }
-        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
+        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((view, crate::queue::presented() + 1));
     }
 }
 
@@ -362,15 +410,29 @@ fn hit_off() -> bool {
     turned_off(&OFF, "LARP_RR_HIT", Some("DARNER_RR_HIT"))
 }
 
-pub(crate) fn view() -> Option<View> {
+// Presentation numbers are a freshness check, not proof of GPU completion.
+fn fresh(now: u64, sampled: u64) -> bool {
+    now.checked_sub(sampled).is_some_and(|age| age <= FRESH_FRAMES)
+}
+
+fn view_at(now: u64) -> Option<(View, u64)> {
     if camera_off() {
         return None;
     }
-    let mut v = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let (mut v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+    if !fresh(now, frame) {
+        return None;
+    }
     if translation_off() {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
-    Some(v)
+    Some((v, frame))
+}
+
+// Both SR and RR call took() on success. This survives the periodic reset
+// of the DLSS diagnostics counters, including during a G-buffer probe.
+fn has_evaluated() -> bool {
+    LAST_TAKEN.load(Relaxed) != 0
 }
 
 pub(crate) fn switching(by_rr: bool) -> bool {
@@ -380,6 +442,7 @@ pub(crate) fn switching(by_rr: bool) -> bool {
 }
 
 pub(crate) fn took(by_rr: bool) {
+    if !by_rr { nrd_evaluated(false); }
     let want = if by_rr { 2 } else { 1 };
     let before = LAST_TAKEN.swap(want, Relaxed);
     if before != 0 && before != want {
@@ -400,6 +463,9 @@ pub(crate) fn creation_failed() {
 }
 
 pub(crate) fn release_guides() {
+    nrd_evaluated(false);
+    *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     convert::release_targets();
 }
 
@@ -420,6 +486,7 @@ pub(crate) struct Guides {
     pub specular_mv: Option<ID3D12Resource>,
     pub packed: bool,
     pub converted: bool,
+    pub nrd: bool,
     pub view: Option<View>,
     _held: Vec<crate::resource::Held>,
 }
@@ -468,6 +535,8 @@ pub(crate) fn gather(
     render: [u32; 2],
     flags: u32,
     color: Option<&ID3D12Resource>,
+    projection_valid: bool,
+    depth: Option<(&ID3D12Resource, [f32; 2])>,
 ) -> Option<Guides> {
     if !ready() {
         return None;
@@ -491,26 +560,51 @@ pub(crate) fn gather(
     } else {
         return fallback(&format!("G-buffer {} not yet seen", gbuffer::pass_key(&map.pass)));
     };
-    if now.saturating_sub(bound.frame) > FRESH_FRAMES {
+    if !fresh(now, bound.frame) {
         return fallback(&format!("G-buffer {} not bound in the last {FRESH_FRAMES} frames", gbuffer::pass_key(&map.pass)));
     }
     let mut held = Vec::new();
+    let camera = view_at(now);
+    let mut reason = if !projection_valid { 1 } else if hit_off() { 2 }
+        else if camera.is_none() { 3 } else { 4 };
     let mut hit_tex = None;
-    if !hit_off() {
+    let mut native_hit = false;
+    let mut hit_shift = None;
+    if projection_valid && !hit_off() {
         let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some((_, sampled)), Some((_, frame))) = (camera, noted) {
+            reason = if sampled != frame { 5 } else if frame != bound.frame { 6 } else { 7 };
+        }
         if let Some((res, frame)) = noted
-            && now.saturating_sub(frame) <= FRESH_FRAMES
+            && camera.is_some_and(|(_, sampled)| sampled == frame)
+            && frame == bound.frame
             && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
-            && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
         {
-            hit_tex = Some(tex);
+            // SAFETY: prepared_texture pins the input for the recording.
+            let desc = unsafe { tex.GetDesc() };
+            if matches!(desc.Format.0, 41 | 54)
+                && desc.Dimension == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && desc.SampleDesc.Count == 1 && desc.DepthOrArraySize == 1
+            {
+                static LOGGED: AtomicBool = AtomicBool::new(false);
+                if !LOGGED.swap(true, Relaxed) {
+                    tracing::info!(frame, width = desc.Width, height = desc.Height, format = desc.Format.0,
+                        "R25.21 RR: SpatialFilter_Std t331 candidate matched camera and G-buffer");
+                }
+                let size = [desc.Width as u32, desc.Height];
+                native_hit = size == render && desc.Format.0 == 54 && desc.MipLevels == 1;
+                hit_shift = convert::hit_shift(render, size);
+                reason = if hit_shift == Some(1) { 10 } else { 8 };
+                hit_tex = Some(tex);
+            }
         }
     }
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
         let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
     };
-    let view = view();
+    if NRD.load(Relaxed) { NRD_REASON.store(reason, Relaxed); }
+    let view = camera.map(|(view, _)| view);
     if map.converts() {
         let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
         let mut get_slot = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
@@ -550,12 +644,23 @@ pub(crate) fn gather(
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view) {
+        // NGX consumes either specular motion or a scalar distance. A native
+        // R16F guide is already pinned by prepared_texture for this list.
+        if specular_mv.is_some() {
+            NRD_REASON.store(9, Relaxed);
+            hit_tex = None;
+        }
+        let direct = if native_hit { hit_tex.take() } else { None };
+        let resample = hit_tex.as_ref().map(|tex| (tex, hit_shift));
+        let nrd_depth = depth.filter(|_| NRD.load(Relaxed) && resample.is_some() && hit_shift == Some(1));
+        let (made, nrd) = match convert::record(list, render, convert::Kinds::of(map), &inputs, resample, color, view, nrd_depth) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
         // The hit distance and reactive mask are made only where their input is.
         let convert::Outputs { albedo, specular, normals, hit, reactive } = made;
+        if nrd { NRD_REASON.store(11, Relaxed); }
+        let hit = direct.or(hit);
         return Some(Guides {
             albedo,
             specular,
@@ -566,6 +671,7 @@ pub(crate) fn gather(
             specular_mv,
             packed: true,
             converted: true,
+            nrd,
             view,
             _held: held,
         });
@@ -605,6 +711,7 @@ pub(crate) fn gather(
         specular_mv,
         packed: map.roughness == Roughness::Packed,
         converted: false,
+        nrd: false,
         view,
         _held: held,
     })
@@ -613,6 +720,14 @@ pub(crate) fn gather(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guide_age_rejects_future_and_expired_samples() {
+        assert!(fresh(12, 12));
+        assert!(fresh(12, 12 - FRESH_FRAMES));
+        assert!(!fresh(12, 11 - FRESH_FRAMES));
+        assert!(!fresh(12, 13));
+    }
 
     #[test]
     fn built_in_map_matches_default_gbuffer() {
@@ -627,11 +742,14 @@ mod tests {
     #[test]
     fn switching_triggers_reset_only_when_changing_mode() {
         LAST_TAKEN.store(0, Relaxed);
+        assert!(!has_evaluated());
         assert!(!switching(true) && !switching(false));
         took(false);
+        assert!(has_evaluated());
         assert!(!switching(false));
         assert!(switching(true));
         took(true);
+        assert!(has_evaluated());
         assert!(!switching(true));
         assert!(switching(false));
         LAST_TAKEN.store(0, Relaxed);
@@ -672,6 +790,9 @@ mod tests {
         words[50] = pos[2].to_bits();
 
         let view = View::of_constants(&words).expect("valid camera constants");
+        let mut invalid = words.clone();
+        invalid[35] = f32::NAN.to_bits();
+        assert!(View::of_constants(&invalid).is_none());
         let p = [pos[0], pos[1], pos[2], 1.0f32];
         let mut transformed = [0.0f32; 4];
         for j in 0..4 {

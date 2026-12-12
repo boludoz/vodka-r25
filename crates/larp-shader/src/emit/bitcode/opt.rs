@@ -4287,6 +4287,15 @@ impl Module {
                             }
                         }
                         if let (true, Some(v)) = (same, one) {
+                            // FOLD keeps the uniform/non-uniform distinction REUSE keeps
+                            // (larpcity/larp #6121, R25.30).
+                            if kinds_apart(&index_kinds, p, v) {
+                                continue;
+                            }
+                            if let V::Inst(i) = v {
+                                // The phi may be the only source of this kind.
+                                index_kinds[i as usize] |= index_kinds[p as usize];
+                            }
                             repl[p as usize] = Some(v);
                             again = true;
                             changed = true;

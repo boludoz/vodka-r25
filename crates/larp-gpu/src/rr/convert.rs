@@ -27,6 +27,7 @@ const GROUP: u32 = 8;
 pub(super) struct Kinds {
     pub oct24: bool,
     pub rough_channel: u32,
+    pub rough_in_normals: bool,
     pub gloss: bool,
     pub specular: u32,
 }
@@ -35,6 +36,7 @@ impl Kinds {
     pub(super) fn of(map: &Map) -> Kinds {
         Kinds {
             oct24: map.normals_kind == Normals::Oct24,
+            rough_in_normals: map.roughness_slot() == map.normals,
             rough_channel: if map.roughness == Roughness::Packed { 3 } else { 0 },
             gloss: matches!(map.roughness, Roughness::Gloss(_)),
             specular: match map.specular_kind {
@@ -47,9 +49,10 @@ impl Kinds {
 
     fn defines(&self) -> String {
         format!(
-            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
+            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define ROUGH_IN_NORMALS {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
             u32::from(self.oct24),
             self.rough_channel,
+            u32::from(self.rough_in_normals),
             u32::from(self.gloss),
             self.specular,
             UNWRITTEN
@@ -123,9 +126,15 @@ void main(uint3 id : SV_DispatchThreadID) {
         return;
     }
     if ((flags & 1u) != 0u) {
-        uint2 hit_size;
-        hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        uint2 coord;
+        [branch] if ((flags & 4u) != 0u) {
+            coord = id.xy >> ((flags >> 3u) & 3u);
+        } else {
+            uint2 hit_size;
+            hit_in.GetDimensions(hit_size.x, hit_size.y);
+            coord = min(id.xy * hit_size / uint2(width, height), hit_size - 1);
+        }
+        hit_out[id.xy] = hit_in[coord];
     }
     if ((flags & 2u) != 0u) {
         float3 c = color_in[id.xy].rgb;
@@ -149,7 +158,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
     float length_squared = dot(n, n);
     n = length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
+#if ROUGH_IN_NORMALS
+    float roughness = saturate(normal_texel[ROUGH_CHANNEL]);
+#else
     float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
+#endif
 #if GLOSS
     roughness = 1.0 - roughness;
 #endif
@@ -522,6 +535,12 @@ fn make_views(
 /// The outputs in the order of the shader's `u0..u4`.
 const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive];
 
+// Only exact power-of-two ratios preserve the original integer floor on both axes.
+pub(super) fn hit_shift(render: [u32; 2], size: [u32; 2]) -> Option<u32> {
+    (0..=2).find(|&shift| size[0] != 0 && size[1] != 0 &&
+        (0..2).all(|i| size[i].checked_mul(1 << shift) == Some(render[i])))
+}
+
 fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; 16] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
     let flags = u32::from(hit) | (u32::from(reactive) << 1);
@@ -540,15 +559,60 @@ fn barriers_for(outputs: &[Option<&ID3D12Resource>; 5]) -> (SmallVec<[Texture; 5
     outputs.iter().flatten().map(|t| srv_to_uav_around(t)).map(|[to_uav, to_srv]| (to_uav, to_srv)).unzip()
 }
 
+// The NRD 4.18 hit-only variant uses the same root layout. t2 is free
+// only when the conversion reads gloss from the normal map.
+fn nrd_pipeline(device: &ID3D12Device, made: &Made) -> Option<&'static ID3D12PipelineState> {
+    struct Pipeline(ID3D12PipelineState);
+    // SAFETY: D3D12 PSOs are immutable and free-threaded.
+    unsafe impl Send for Pipeline {}
+    unsafe impl Sync for Pipeline {}
+    static PSO: OnceLock<Option<Pipeline>> = OnceLock::new();
+    PSO.get_or_init(|| {
+        let code = include_bytes!("nrd_hit.dxil");
+        // SAFETY: root signature lives with the cached conversion pipeline.
+        let result = unsafe {
+            device.CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&made.root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            })
+        };
+        match result {
+            Ok(pso) => Some(Pipeline(pso)),
+            Err(e) => {
+                super::NRD_ERROR.store(true, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!("NRD hit unavailable, retaining RR guide: {e}");
+                None
+            }
+        }
+    }).as_ref().map(|p| &p.0)
+}
+
+fn depth_view(desc: D3D12_RESOURCE_DESC, size: [u32; 2]) -> Option<DXGI_FORMAT> {
+    if desc.Width < u64::from(size[0]) || desc.Height < size[1] || desc.DepthOrArraySize != 1
+        || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1
+        || desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) {
+        return None;
+    }
+    match desc.Format {
+        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_FLOAT => Some(DXGI_FORMAT_R32_FLOAT),
+        DXGI_FORMAT_R24G8_TYPELESS => Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS),
+        DXGI_FORMAT_R32G8X24_TYPELESS => Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS),
+        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_R16_UNORM => Some(DXGI_FORMAT_R16_UNORM),
+        _ => None,
+    }
+}
+
 pub(super) fn record(
     list: &HostList,
     render: [u32; 2],
     kinds: Kinds,
     inputs: &[Input<'_>; 4],
-    hit: Option<&ID3D12Resource>,
+    hit: Option<(&ID3D12Resource, Option<u32>)>,
     color: Option<&ID3D12Resource>,
     view: Option<super::View>,
-) -> Result<Outputs, String> {
+    depth: Option<(&ID3D12Resource, [f32; 2])>,
+) -> Result<(Outputs, bool), String> {
     let Some(host) = crate::host::host() else {
         return Err("host device unavailable".to_owned());
     };
@@ -557,8 +621,36 @@ pub(super) fn record(
     let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
     let (heap, slot) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let table = make_views(&host.device, &heap, slot, inputs, hit, color, &present);
-    let words = constants(render, view, hit.is_some(), color.is_some());
+    let shift = hit.and_then(|(_, shift)| shift);
+    let hit = hit.map(|(texture, _)| texture);
+    let nrd = depth.and_then(|(tex, ab)| {
+        if shift != Some(1) || !kinds.oct24 || !kinds.rough_in_normals || !kinds.gloss
+            || kinds.rough_channel != 0 || !view.is_some_and(|v| v.scale.iter().all(|&s| s.is_finite() && s > 0.0))
+            || !ab.iter().all(|x| x.is_finite()) || ab[1] == 0.0 {
+            return None;
+        }
+        // SAFETY: the DLSS depth input is held through this dispatch.
+        let desc = unsafe { tex.GetDesc() };
+        let Some(format) = depth_view(desc, render) else {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(format = desc.Format.0, "NRD hit: incompatible depth view");
+            }
+            return None;
+        };
+        let pso = nrd_pipeline(&host.device, made)?;
+        list.keep(tex);
+        Some((tex, format, ab, pso))
+    });
+    let mut bindings = inputs.each_ref().map(|i| Input { texture: i.texture, view_format: i.view_format });
+    if let Some((tex, format, _, _)) = nrd {
+        bindings[2] = Input { texture: tex, view_format: format.0 as u32 };
+    }
+    let table = make_views(&host.device, &heap, slot, &bindings, hit, color, &present);
+    let mut words = constants(render, view, hit.is_some(), color.is_some());
+    if let Some(bits) = shift {
+        words[15] |= 4 | (bits << 3);
+    }
     for tex in present.iter().flatten() {
         list.keep(*tex);
     }
@@ -571,13 +663,24 @@ pub(super) fn record(
     unsafe {
         list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
         list.list.SetComputeRootSignature(&made.root);
+        if let Some((_, _, ab, pso)) = nrd {
+            let mut params = words;
+            params[2] = ab[0].to_bits();
+            params[3] = ab[1].to_bits();
+            list.list.SetPipelineState(pso);
+            list.list.SetComputeRoot32BitConstants(0, 16, params.as_ptr().cast(), 0);
+            list.list.SetComputeRootDescriptorTable(1, table);
+            list.list.Dispatch((render[0]/2).div_ceil(GROUP), (render[1]/2).div_ceil(GROUP), 1);
+            // Exclusive writer of u3. The conversion writes only the other UAVs.
+            words[15] &= !1;
+        }
         list.list.SetPipelineState(&made.pso);
         list.list.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
         list.list.SetComputeRootDescriptorTable(1, table);
         list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
     record_textures(&list.list, &to_srv);
-    Ok(outputs)
+    Ok((outputs, nrd.is_some()))
 }
 
 #[cfg(test)]
@@ -585,12 +688,54 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires D3D12"]
+    fn nrd_half_resolution_records_only_with_matching_inputs() {
+        let host = crate::host::host().unwrap();
+        let size = [64, 32];
+        let normal = create_texture(&host.device, size, FORMAT).unwrap();
+        let hit = create_texture(&host.device, [32,16], DXGI_FORMAT_R32_FLOAT).unwrap();
+        let depth = create_texture(&host.device, size, DXGI_FORMAT_R32_FLOAT).unwrap();
+        let inputs = std::array::from_fn(|_| Input { texture: &normal, view_format: 0 });
+        let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
+        let list = host.new_list().unwrap();
+        let camera = super::super::View { scale: [1.0; 2], position: [0.0; 3], world_to_view: [[0.0;4];4], view_to_world: [[0.0;4];4] };
+        for (projection, expected) in [(None, false), (Some((&depth, [0.0, 0.1])), true), (Some((&normal, [0.0, 0.1])), false)] {
+            let (_, used) = record(&list, size, kinds, &inputs, Some((&hit, Some(1))), None, Some(camera), projection).unwrap();
+            assert_eq!(used, expected);
+        }
+        list.close();
+        list.release();
+    }
+
+    #[test]
+    fn exact_hit_resampling_matches_integer_coordinates() {
+        for render in [[1712, 960], [2560, 1440], [3840, 2160]] {
+            for bits in 0..=2 {
+                let size = render.map(|v| v >> bits);
+                assert_eq!(hit_shift(render, size), Some(bits));
+                for i in 0..2 {
+                    for x in 0..render[i] {
+                        assert_eq!(x >> bits, x * size[i] / render[i]);
+                    }
+                }
+            }
+        }
+        assert_eq!(hit_shift([1711, 960], [856, 480]), None);
+        assert_eq!(hit_shift([1712, 960], [856, 960]), None);
+        assert_eq!(hit_shift([0, 0], [0, 0]), None);
+    }
+
+    #[test]
     fn convert_hlsl_compiles_for_default_kinds() {
         let map = Map::parse(super::super::BUILT_IN).unwrap();
-        let source = format!("{}{SOURCE}", Kinds::of(&map).defines());
-        let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-            .expect("RR convert HLSL must compile under FXC cs_5_1");
-        assert!(!code.is_empty());
+        let kinds = Kinds::of(&map);
+        assert!(kinds.rough_in_normals);
+        for shared in [true, false] {
+            let source = format!("{}{SOURCE}", Kinds { rough_in_normals: shared, ..kinds }.defines());
+            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .expect("RR convert HLSL must compile under FXC cs_5_1");
+            assert!(!code.is_empty());
+        }
     }
 
     /// The body of the first block in [`SOURCE`] opened by `header`, braces matched.
@@ -730,8 +875,8 @@ mod tests {
         let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
         let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
         let list = host.new_list().unwrap();
-        let first = record(&list, size, kinds, &inputs, None, None, None).unwrap();
-        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None).unwrap();
+        let (first, _) = record(&list, size, kinds, &inputs, None, None, None, None).unwrap();
+        let (second, _) = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None, None).unwrap();
         assert!(first.hit.is_none() && first.reactive.is_none());
         assert!(second.reactive.is_some(), "a colour input makes the reactive mask");
         assert_eq!(first.albedo, second.albedo, "the guides are kept, not made again");

@@ -219,7 +219,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr => {
+        Target::RayReconstruction | Target::NrdHit | Target::ScreenEffect(_) | Target::Hdr => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -265,6 +265,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
+        Target::NrdHit => larp_gpu::rr::nrd_ask(value.is_some_and(|v| v != 0.0)),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
@@ -299,6 +300,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
+        Target::NrdHit => larp_gpu::rr::nrd_status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
@@ -630,6 +632,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Sharpening
             | Target::Sharpener
             | Target::RayReconstruction
+            | Target::NrdHit
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -666,6 +669,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Sharpening
             | Target::Sharpener
             | Target::RayReconstruction
+            | Target::NrdHit
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1180,6 +1184,16 @@ mod tests {
         assert_eq!(listed_within(1680, 1050), (1664, 936));
         assert_eq!(listed_within(1280, 800), (1280, 720));
         assert_eq!(listed_within(800, 600), (1280, 720));
+    }
+
+    #[test]
+    fn nrd_setting_controls_only_the_hit_pass() {
+        let def = SETTINGS.iter().find(|s| s.target == Target::NrdHit).unwrap();
+        assert!(parse(def, "on").is_some());
+        ours(def.target, Some(1.0));
+        assert!(ours_status(def.target).starts_with("On"));
+        ours(def.target, Some(0.0));
+        assert_eq!(ours_status(def.target), "Off");
     }
 
     #[test]

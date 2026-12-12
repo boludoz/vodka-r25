@@ -911,7 +911,9 @@ struct Scratch {
     constants: Vec<u32>,
     /// [`State::set_targets`]: the host's render target views.
     rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
-    tables: TableScratch,
+    // Allocate on first use. Each stage can then borrow the rest of State
+    // while moving just one pointer out and back, instead of six vectors.
+    tables: Option<Box<TableScratch>>,
 }
 
 /// Temporary data for the tables of one shader stage.
@@ -950,12 +952,14 @@ impl Scratch {
         addresses.reuse();
         constants.reuse();
         rtvs.reuse();
-        tables.words.reuse();
-        tables.starts.reuse();
-        tables.selected.reuse();
-        tables.twins.reuse();
-        tables.viewed.reuse();
-        tables.kinds.reuse();
+        if let Some(tables) = tables {
+            tables.words.reuse();
+            tables.starts.reuse();
+            tables.selected.reuse();
+            tables.twins.reuse();
+            tables.viewed.reuse();
+            tables.kinds.reuse();
+        }
     }
 }
 
@@ -3245,8 +3249,8 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
-        let collect_rr = crate::rr::gbuffer::active();
-        let mut gb_slots = if collect_rr { Vec::with_capacity(self.target_views.len()) } else { Vec::new() };
+        let collect_rr = crate::rr::gbuffer::active(self.target_views.len(), self.depth_view.is_some());
+        let mut gb_slots = smallvec::SmallVec::<[(usize, u32); 8]>::new();
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 if collect_rr {
@@ -3266,14 +3270,15 @@ impl State {
                 }
                 continue;
             };
+            let desc = record.desc();
             if collect_rr {
-                let fmt = record.desc().map_or(0, |d| d.Format.0 as u32);
+                let fmt = desc.as_ref().map_or(0, |d| d.Format.0 as u32);
                 gb_slots.push((record.resource as usize, fmt));
             }
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), desc.as_ref()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
@@ -5785,11 +5790,15 @@ impl State {
             return;
         }
         if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
-            let words = self.probe_view_words(true, 1, 152, 0, 120);
+            // TemporalResolve2_Opaque_FrameStatistics: b0 at slot 1 + 0x260.
+            // View::of_constants only reads words 0..=50.
+            let words = self.probe_view_words(true, 1, 152, 0, 51);
             if !words.is_empty() {
                 crate::rr::note_view(&words);
             }
         }
+        // SpatialFilter_Std: existing candidate t331 (+0xe0), NOT t388 (+0x40).
+        // Do not reinterpret the signed, multi-channel t388 as a scalar distance.
         if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
             && let Some(resource) = self.resolve_table_resource(true, 1, 56)
         {
@@ -5961,18 +5970,26 @@ impl State {
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
-        let mut scratch = std::mem::take(&mut self.scratch.tables);
-        scratch.words.clear();
-        scratch.starts.clear();
-        let handle = self.stage_lists(list, t, plan, compute, list_ctx, made, &mut scratch);
-        // The views are needed only while making this stage's lists.
-        scratch.twins.clear();
-        self.scratch.tables = scratch;
+        let handle = self.with_table_scratch(|state, scratch| {
+            state.stage_lists(list, t, plan, compute, list_ctx, made, scratch)
+        });
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
         }
         handle
+    }
+
+    #[inline]
+    fn with_table_scratch<T>(&mut self, bind: impl FnOnce(&mut Self, &mut TableScratch) -> T) -> T {
+        let mut scratch = self.scratch.tables.take().unwrap_or_default();
+        scratch.words.clear();
+        scratch.starts.clear();
+        let result = bind(self, &mut scratch);
+        // The views are needed only while making this stage's lists.
+        scratch.twins.clear();
+        self.scratch.tables = Some(scratch);
+        result
     }
 
     /// [`State::table_lists`], with the bind's vectors: the words of the
@@ -6140,6 +6157,8 @@ impl State {
                     None
                 };
                 if !needs_byte_views || cached_own.is_some() {
+                    #[cfg(feature = "diagnostics")]
+                    let pipeline = self.pipeline;
                     if let Some(built) = self.built_mut_opt(compute, at) {
                         if built.counts != now {
                             if built.counts.buffers != now.buffers || built.counts.textures != now.textures {
@@ -6182,7 +6201,7 @@ impl State {
                                     && let Some(View::Constant(address, size)) = crate::descriptor::view(table + k as u64 * 32)
                                 {
                                     let place = (std::ptr::from_ref(t) as usize, slot, dword);
-                                    crate::constcheck::read_past(place, address, size, end, computed, || program_of(self.pipeline, t));
+                                    crate::constcheck::read_past(place, address, size, end, computed, || program_of(pipeline, t));
                                 }
                             }
                         }
@@ -6476,8 +6495,7 @@ impl State {
                 built.words.resize(count.max(1) as usize, host.title_null());
                 built.at.clear();
                 built.at.resize(built.words.len(), 0);
-                built.records.clear();
-                built.records.resize(built.entries.len(), [0; 4]);
+                built.prepare_snapshots(layout);
             }
             // What lasted until a count that moved is owed again by a
             // carried entry, as by a standing list's below.
@@ -6492,8 +6510,7 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
-            for i in 0..built.entries.len() {
-                let e = built.entries[i];
+            built.rebuild_entries(|built, i, e| {
                 let k = e & tablefill::INDEX;
                 let title = title(k);
                 let record = title.map_or([0; 4], |_| crate::descriptor::record_words(handle(k)));
@@ -6514,7 +6531,7 @@ impl State {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
                         self.carry_checked(list, title, host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
-                        built.entries[i] = match Lasts::of(old) {
+                        let carried_entry = match Lasts::of(old) {
                             Lasts::Buffers if buf_emptied => old | OWED,
                             Lasts::Textures if tex_emptied => old | OWED,
                             Lasts::Opening if opened => old | OWED,
@@ -6524,7 +6541,7 @@ impl State {
                             built.bytes.push(k);
                         }
                         carried += 1;
-                        continue;
+                        return Some(carried_entry);
                     }
                     // A single slot of the list's own with a view of the
                     // record: taken again for the same record, as at a walk
@@ -6550,10 +6567,11 @@ impl State {
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
-                built.records[i] = record;
-                built.entries[i] = walked(e, &entry);
-            }
-            built.owe();
+                if layout != 0 {
+                    built.records[i] = record;
+                }
+                Some(walked(e, &entry))
+            })?;
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
@@ -8149,21 +8167,79 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
-    /// Sets `owed`, `lasts_mask`, and `owing` by the entries that are [`OWED`].
-    fn owe(&mut self) {
+    // Only a transient layout can carry entries. Still decode the live
+    // descriptor for both paths, but never retain persistent snapshots.
+    fn prepare_snapshots(&mut self, layout: u64) {
+        self.records.clear();
+        if layout != 0 {
+            self.records.resize(self.entries.len(), [0; 4]);
+        }
+    }
+
+    /// Resolves each entry once. A failed build stays invalid and a retry
+    /// starts its pending-work accounting again from zero.
+    #[inline]
+    fn rebuild_entries(&mut self, mut resolve: impl FnMut(&mut Self, usize, u32) -> Option<u32>) -> Option<()> {
+        debug_assert!(!self.made);
+        let word_count = self.words.len();
+        self.reset_owing();
+        for i in 0..self.entries.len() {
+            let entry = self.entries[i];
+            let entry = resolve(self, i, entry)?;
+            debug_assert_eq!(self.words.len(), word_count);
+            self.set_entry(i, entry);
+        }
+        #[cfg(debug_assertions)]
+        self.assert_owing_matches_rescan();
+        Some(())
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_owing_matches_rescan(&self) {
+        let mut owing = vec![0; self.words.len().div_ceil(64)];
+        let mut owed = 0;
+        let mut mask = 0u8;
+        for &entry in &self.entries {
+            mask |= 1u8 << (Lasts::of(entry) as u8);
+            if entry & OWED != 0 {
+                let slot = (entry & crate::tablefill::INDEX) as usize;
+                owing[slot / 64] |= 1 << (slot % 64);
+                owed += 1;
+            }
+        }
+        debug_assert_eq!(self.owed, owed);
+        debug_assert_eq!(self.lasts_mask, mask);
+        debug_assert_eq!(self.owing, owing);
+    }
+
+    fn reset_owing(&mut self) {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
-        let mut mask = 0u8;
-        for &e in &self.entries {
-            mask |= 1u8 << (Lasts::of(e) as u8);
-            if e & OWED != 0 {
-                let k = (e & crate::tablefill::INDEX) as usize;
-                self.owing[k / 64] |= 1 << (k % 64);
-                self.owed += 1;
-            }
+        self.lasts_mask = 0;
+    }
+
+    fn note_owed(&mut self, e: u32) {
+        self.lasts_mask |= 1u8 << (Lasts::of(e) as u8);
+        if e & OWED != 0 {
+            let k = (e & crate::tablefill::INDEX) as usize;
+            self.owing[k / 64] |= 1 << (k % 64);
+            self.owed += 1;
         }
-        self.lasts_mask = mask;
+    }
+
+    /// Record a rebuilt entry and its pending work in the same pass.
+    fn set_entry(&mut self, i: usize, e: u32) {
+        self.entries[i] = e;
+        self.note_owed(e);
+    }
+
+    /// Sets `owed`, `lasts_mask`, and `owing` by the entries that are [`OWED`].
+    fn owe(&mut self) {
+        self.reset_owing();
+        for i in 0..self.entries.len() {
+            self.note_owed(self.entries[i]);
+        }
     }
 
     /// Whether the entry at slot `k` of the table is owed.
@@ -8633,6 +8709,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rebuilding_records_pending_work_by_slot_and_counts_each_entry() {
+        let mut built = Built { words: vec![0; 131], entries: vec![130, 64, 1, 1], ..Default::default() };
+        let mut walked_slots = Vec::new();
+        built
+            .rebuild_entries(|_, i, entry| {
+                if matches!(i, 0 | 2) {
+                    return Some(entry | OWED);
+                }
+                walked_slots.push(entry);
+                Some(walked(entry, &Entry { word: 0, owed: i == 3, lasts: Lasts::List, own: Own::None }))
+            })
+            .unwrap();
+        assert_eq!(walked_slots, [64, 1]);
+        let list = (Lasts::List as u32) << LASTS_SHIFT;
+        assert_eq!(built.entries, [130 | OWED, 64 | list, 1 | OWED, 1 | list | OWED]);
+        assert_eq!(built.owed, 3);
+        assert_eq!(built.owing, [2, 0, 4]);
+
+        assert!(built.rebuild_entries(|_, i, entry| (i == 0).then_some(entry | OWED)).is_none());
+        assert!(!built.made);
+        built.rebuild_entries(|_, _, entry| Some(entry & crate::tablefill::INDEX)).unwrap();
+        assert_eq!(built.owed, 0);
+        assert_eq!(built.owing, [0, 0, 0]);
+        built.words.truncate(2);
+        built.entries.clear();
+        built.entries.push(1);
+        built.rebuild_entries(|_, _, entry| Some(entry)).unwrap();
+        assert_eq!(built.owed, 0);
+        assert_eq!(built.owing, [0]);
+    }
+
+    #[test]
+    fn table_scratch_survives_a_failed_bind_and_drops_oversized_storage_on_reset() {
+        let mut state = State::default();
+        state.scratch.clear();
+        assert!(state.scratch.tables.is_none());
+        let failed = state.with_table_scratch(|_, scratch| {
+            scratch.words.push(7);
+            scratch.starts.push(Placed { slot: 0, source: Source::Own(0), len: 1, chunk: 0, offset: 0 });
+            scratch.twins.push((0, View::Constant(1, 8), View::Constant(2, 8)));
+            None::<()>
+        });
+        assert!(failed.is_none());
+        let saved = state.scratch.tables.as_deref().unwrap();
+        assert!(saved.twins.is_empty());
+        let ptr = std::ptr::from_ref(saved);
+        state.with_table_scratch(|_, scratch| {
+            assert_eq!(std::ptr::from_ref(scratch), ptr);
+            assert!(scratch.words.is_empty() && scratch.starts.is_empty());
+            scratch.words.reserve(crate::host::KEEP_BYTES / size_of::<u32>() + 1);
+            scratch.selected.push(2);
+        });
+        state.scratch.clear();
+        let saved = state.scratch.tables.as_deref().unwrap();
+        assert_eq!(saved.words.capacity(), 0);
+        assert!(saved.selected.is_empty());
+    }
+
+    #[test]
     fn forgetting_a_heap_drops_only_that_heaps_picks() {
         let (gone, kept) = (usize::MAX - 1, usize::MAX - 2);
         {
@@ -8884,6 +9019,21 @@ mod lasts_tests {
         assert_eq!(built.lasts_mask & base.dirty_mask(tex_only), 0);
         assert_ne!(built.lasts_mask & base.dirty_mask(buf_changed), 0);
         assert_eq!(Lasts::of((Lasts::Textures as u32) << LASTS_SHIFT), Lasts::Textures);
+    }
+
+    #[test]
+    fn only_transient_tables_retain_snapshots() {
+        let mut built = Built::default();
+        built.entries.resize(128, 0);
+        built.prepare_snapshots(0);
+        assert_eq!(built.records.capacity(), 0);
+        built.prepare_snapshots(1);
+        assert_eq!(built.records.len(), 128);
+        built.records[0] = [42; 4];
+        built.prepare_snapshots(0);
+        assert!(built.records.is_empty());
+        built.prepare_snapshots(1);
+        assert_eq!(built.records[0], [0; 4]);
     }
 
     #[test]

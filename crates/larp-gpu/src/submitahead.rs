@@ -1,4 +1,4 @@
-//! Opt-in `LARP_SUBMIT_AHEAD=1`: offloads the title's queue submissions and
+//! Local R25.29 default `LARP_SUBMIT_AHEAD=1`: offloads the title's queue submissions and
 //! subsequent queue `Signal`/`Wait` calls onto a dedicated layer thread
 //! (`larp-submit-ahead`), preserving strict call order while letting the
 //! title's `ExecuteCommandLists` return as soon as host-side command lists are
@@ -50,16 +50,16 @@ use std::time::Instant;
 const MOST_QUEUED: usize = 64;
 
 /// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
-fn opted_value(v: &str) -> bool {
+pub(crate) fn opted_value(v: &str) -> bool {
     let v = v.trim();
     v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
 }
 
-/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
+/// Enabled locally unless explicitly disabled or GPU timings require inline submission.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
+        if !crate::renderopt::local_default("LARP_SUBMIT_AHEAD") {
             return false;
         }
         if !crate::host::late() {
@@ -87,12 +87,42 @@ struct Line {
     queue: VecDeque<(Work, Instant)>,
     pushed: u64,
     done: u64,
+    blocked_producers: usize,
+    next_drain: Option<u64>,
 }
 
-static LINE: Mutex<Line> = Mutex::new(Line { queue: VecDeque::new(), pushed: 0, done: 0 });
-/// Signalled when work is pushed to [`LINE`].
+impl Line {
+    const fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            pushed: 0,
+            done: 0,
+            blocked_producers: 0,
+            next_drain: None,
+        }
+    }
+
+    fn register_drain(&mut self, target: u64) {
+        self.next_drain = Some(self.next_drain.map_or(target, |next| next.min(target)));
+    }
+
+    fn finish(&mut self) -> bool {
+        self.done += 1;
+        if self.next_drain == Some(self.done) {
+            // Later drains register again after the broadcast if still pending.
+            self.next_drain = None;
+            return true;
+        }
+        false
+    }
+}
+
+static LINE: Mutex<Line> = Mutex::new(Line::new());
+/// Signalled when an idle worker gets work.
 static GIVEN: Condvar = Condvar::new();
-/// Signalled when the worker completes work (wakes drains and full-queue waiters).
+/// Signalled when the worker takes a call and a producer needs room.
+static ROOM: Condvar = Condvar::new();
+/// Signalled when the earliest pending drain reaches its target.
 static RAN: Condvar = Condvar::new();
 /// Lock-free mirror of [`Line::pushed`] and [`Line::done`] for [`busy`] (updated under [`LINE`]).
 static PUSHED: AtomicU64 = AtomicU64::new(0);
@@ -167,20 +197,30 @@ fn push(work: Work) {
         return;
     }
     let mut line = lock();
+    let mut full_since = None;
     if line.queue.len() >= MOST_QUEUED {
-        let began = Instant::now();
+        full_since = Some(Instant::now());
+        line.blocked_producers += 1;
         while line.queue.len() >= MOST_QUEUED {
-            line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
+            line = ROOM.wait(line).unwrap_or_else(|e| e.into_inner());
         }
-        add(FULL, 1);
-        add(FULL_US, began.elapsed().as_micros() as u64);
+        line.blocked_producers -= 1;
     }
-    line.queue.push_back((work, Instant::now()));
+    let idle = line.done == line.pushed;
+    let at = Instant::now();
+    line.queue.push_back((work, at));
     line.pushed += 1;
     PUSHED.store(line.pushed, SeqCst);
-    STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
+    let queued = line.queue.len();
     drop(line);
-    GIVEN.notify_one();
+    if idle {
+        GIVEN.notify_one();
+    }
+    STATS[QUEUED_MOST].fetch_max(queued as u64, Relaxed);
+    if let Some(began) = full_since {
+        add(FULL, 1);
+        add(FULL_US, at.duration_since(began).as_micros() as u64);
+    }
 }
 
 /// Enqueues a detached title submission (taken starting at `began`).
@@ -214,11 +254,15 @@ fn wait_all(why: Drain) {
         return;
     }
     while line.done < target {
+        line.register_drain(target);
         line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     drop(line);
     add(DRAINS + 2 * why as usize, 1);
-    add(DRAINS + 2 * why as usize + 1, began.elapsed().as_micros() as u64);
+    add(
+        DRAINS + 2 * why as usize + 1,
+        began.elapsed().as_micros() as u64,
+    );
 }
 
 fn run(work: Work) {
@@ -238,15 +282,17 @@ fn worker() {
         use windows::Win32::System::Threading::*;
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
+    let mut line = lock();
     loop {
-        let (work, at) = {
-            let mut line = lock();
-            while line.queue.is_empty() {
-                line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
-            }
-            let Some((work, at)) = line.queue.pop_front() else { continue };
-            (work, at)
+        let Some((work, at)) = line.queue.pop_front() else {
+            line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
+            continue;
         };
+        let needs_room = line.blocked_producers != 0;
+        drop(line);
+        if needs_room {
+            ROOM.notify_one();
+        }
         let delay = at.elapsed().as_micros() as u64;
         add(RUNS, 1);
         add(DELAY_US, delay);
@@ -257,16 +303,18 @@ fn worker() {
         let began = Instant::now();
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
             // Mirror the title-thread FFI boundary where unwinding is impossible.
-            tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): a queued title call panicked on larp-submit-ahead; aborting");
+            tracing::error!(
+                "submit ahead (LARP_SUBMIT_AHEAD): a queued title call panicked on larp-submit-ahead; aborting"
+            );
             std::process::abort();
         }
         add(RUN_US, began.elapsed().as_micros() as u64);
-        {
-            let mut line = lock();
-            line.done += 1;
-            DONE.store(line.done, SeqCst);
+        line = lock();
+        let wake_drains = line.finish();
+        DONE.store(line.done, SeqCst);
+        if wake_drains {
+            RAN.notify_all();
         }
-        RAN.notify_all();
     }
 }
 
@@ -279,9 +327,18 @@ pub(crate) fn line(frames: f64) {
     let per = |v: u64| v as f64 / frames;
     let ms = |us: u64| us as f64 / 1e3 / frames;
     let runs = s[RUNS].max(1);
-    let drain = |d: Drain| (per(s[DRAINS + 2 * d as usize]), ms(s[DRAINS + 2 * d as usize + 1]));
-    let (present, fence, release, other) =
-        (drain(Drain::Present), drain(Drain::Fence), drain(Drain::Release), drain(Drain::Other));
+    let drain = |d: Drain| {
+        (
+            per(s[DRAINS + 2 * d as usize]),
+            ms(s[DRAINS + 2 * d as usize + 1]),
+        )
+    };
+    let (present, fence, release, other) = (
+        drain(Drain::Present),
+        drain(Drain::Fence),
+        drain(Drain::Release),
+        drain(Drain::Other),
+    );
     tracing::info!(
         "submit ahead (LARP_SUBMIT_AHEAD), a frame over {frames:.0} frames: {:.1} title submissions ({:.1} lists) \
          and {:.1} signals and waits behind them; on the title's threads {:.3} ms taking the lists, {:.3} ms waiting \
@@ -312,7 +369,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, opted_value, push, wait_all};
+    use super::{Drain, Line, Work, opted_value, push, wait_all};
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -327,6 +384,22 @@ mod tests {
         assert!(!opted_value("false"));
         assert!(!opted_value(""));
         assert!(!opted_value("2"));
+    }
+
+    #[test]
+    fn overlapping_drains_wake_at_the_earliest_target() {
+        let mut line = Line::new();
+        line.pushed = 4;
+        line.register_drain(2);
+        line.register_drain(3);
+        assert!(!line.finish());
+        assert!(line.finish());
+        // A new drain can take the lock before the woken waiter registers again.
+        line.register_drain(4);
+        line.register_drain(3);
+        assert!(line.finish());
+        line.register_drain(4);
+        assert!(line.finish());
     }
 
     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.

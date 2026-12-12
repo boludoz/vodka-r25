@@ -195,8 +195,37 @@ float max3(float3 v) {
     return max(v.r, max(v.g, v.b));
 }
 
+#if SHARPEN_HDR
+// Store the perceptual color and original peak once per texel.
+// The 8x8 output tile has a one-texel halo, including the corners for CAS.
+groupshared float4 tile[100];
+float4 prepare(float3 raw) {
+    float3 lin = sanitize(raw);
+    return float4(to_work(lin), max3(lin));
+}
+#endif
+
 [numthreads(8, 8, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
+void main(uint3 tid : SV_DispatchThreadID, uint2 local : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+#if SHARPEN_HDR
+    int2 pos = int2(tid.xy);
+    uint k = (local.y + 1) * 10 + local.x + 1;
+    float4 center = load_clamped(pos);
+    tile[k] = prepare(center.rgb);
+    if (lane < 36) {
+        // Top and bottom rows, then the two side columns without their corners.
+        uint edge = lane < 10 ? lane : lane < 20 ? lane + 80 :
+            (lane - 20) / 2 * 10 + 10 + (lane & 1) * 9;
+        int2 offset = int2(edge % 10, edge / 10) - 1;
+        tile[edge] = prepare(load_clamped(pos - int2(local) + offset).rgb);
+    }
+    // Out-of-range lanes still populate the clamped border of a partial group.
+    GroupMemoryBarrierWithGroupSync();
+    if (tid.x >= g_width || tid.y >= g_height) return;
+    float3 b = tile[k-10].rgb, d = tile[k-1].rgb, e = tile[k].rgb;
+    float3 f = tile[k+1].rgb, h = tile[k+10].rgb;
+    float max_lin = max(max(max(tile[k-10].w, tile[k-1].w), max(tile[k+1].w, tile[k+10].w)), tile[k].w);
+#else
     if (tid.x >= g_width || tid.y >= g_height) {
         return;
     }
@@ -215,10 +244,16 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float3 h = to_work(h_lin);
 
     float max_lin = max(max(max(max3(b_lin), max3(d_lin)), max(max3(f_lin), max3(h_lin))), max3(e_lin));
+#endif
     float s = saturate(g_strength);
 
 #if SHARPEN_CAS
     // AMD FidelityFX CAS (Contrast Adaptive Sharpening) with 3x3 soft min/max.
+#if SHARPEN_HDR
+    float3 a = tile[k-11].rgb, c = tile[k-9].rgb;
+    float3 g = tile[k+9].rgb, i = tile[k+11].rgb;
+    max_lin = max(max_lin, max(max(tile[k-11].w, tile[k-9].w), max(tile[k+9].w, tile[k+11].w)));
+#else
     float3 a_lin = sanitize(load_clamped(pos + int2(-1, -1)).rgb);
     float3 c_lin = sanitize(load_clamped(pos + int2( 1, -1)).rgb);
     float3 g_lin = sanitize(load_clamped(pos + int2(-1,  1)).rgb);
@@ -229,6 +264,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float3 i = to_work(i_lin);
     max_lin = max(max_lin, max(max(max3(a_lin), max3(c_lin)), max(max3(g_lin), max3(i_lin))));
 
+#endif
     float3 mnRGB = min(min(min(d, e), min(f, b)), h);
     float3 mnRGB2 = min(mnRGB, min(min(a, c), min(g, i)));
     mnRGB += mnRGB2;

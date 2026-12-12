@@ -583,9 +583,46 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(6);
         any = true;
     }
+    if h == WATER_RESOLVE {
+        // (tag 10: 9 is taken inside the lowering lists above)
+        f.u64(10);
+        f.list(WATER_FALLBACK_LOADS, |f, &offset| f.usize(offset));
+        any = true;
+    }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+// CS_TemporalResolve2_Water (9a33a94e28209a2f) falls back to two five-tap searches when its
+// depth-guided samples fail. These ten radiance loads are the only ones that skip the
+// producers' ray-ID check: a texel no ray wrote keeps whatever an earlier pass left in its
+// aliased storage, and the search took it as a reflection (specks and blue edges on water).
+// iceboerg00/larp-amd #720, ported (R25.30).
+const WATER_RESOLVE: u64 = 0x9a33_a94e_2820_9a2f;
+const WATER_FALLBACK_LOADS: &[usize] = &[
+    0x12244, 0x12294, 0x122d0, 0x12314, 0x1236c,
+    0x1246c, 0x124bc, 0x124f8, 0x1253c, 0x12594,
+];
+
+/// Whether the load at `offset` of the program `hash` is one of the water resolve's fallback
+/// radiance reads ([`WATER_FALLBACK_LOADS`]).
+pub(super) fn water_fallback_load(hash: u64, offset: usize) -> bool {
+    hash == WATER_RESOLVE && WATER_FALLBACK_LOADS.contains(&offset)
+}
+
+#[cfg(test)]
+mod water_fallback_tests {
+    use super::{WATER_RESOLVE, water_fallback_load};
+
+    #[test]
+    fn only_the_fallback_taps_are_guarded() {
+        assert!(water_fallback_load(WATER_RESOLVE, 0x12244));
+        assert!(water_fallback_load(WATER_RESOLVE, 0x12594));
+        assert!(!water_fallback_load(WATER_RESOLVE, 0x112bc));
+        assert!(!water_fallback_load(WATER_RESOLVE, 0x127b8));
+        assert!(!water_fallback_load(0, 0x12244));
+    }
 }
 
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its

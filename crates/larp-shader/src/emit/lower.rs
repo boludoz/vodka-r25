@@ -4505,6 +4505,9 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        if self.x.native.stage == HwStage::Ps {
+            align_unread_row_modes(&mut self.s.inputs);
+        }
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -13944,6 +13947,8 @@ impl<'a> Lower<'a> {
         let iu = self.s.m.undef(self.s.t.i32);
         // A gather at a named level, done as four texel reads (below).
         let mut gathered: Option<[V; 4]> = None;
+        // The water resolve's fallback reads: whether a ray wrote the texel (`water_ray_valid`).
+        let mut valid_ray = None;
         // The results to take the channels from: one, or one per sampler a branch chooses
         // between, with the number of the chosen one (`chosen_samplers`).
         let mut chosen = None;
@@ -14228,6 +14233,14 @@ impl<'a> Lower<'a> {
                     // length of 0 gives minus infinity, which the sampler
                     // clamps to level 0.
                     let lod = self.unary(23, texels);
+                    // SampleLevel takes no clamp, so the instruction's least level (`_cl`),
+                    // which the other samples hand to the host's sampler, is applied to the
+                    // level here (larpcity/larp #3832, R25.30).
+                    let lod = if has_cl {
+                        self.binary(35, lod, clamp) // maximum
+                    } else {
+                        lod
+                    };
                     args.extend(&os);
                     args.push(lod);
                     Some(("sampleLevel.f32", 62))
@@ -14379,6 +14392,12 @@ impl<'a> Lower<'a> {
             let mut args = vec![h, mip];
             args.extend(&cs);
             args.extend([iu, iu, iu]);
+            if !int_load
+                && super::by_hash::water_fallback_load(super::by_hash::current_hash(), inst.machine.offset)
+            {
+                let place = [args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]];
+                valid_ray = Some(self.water_ray_valid(c, src, place)?);
+            }
             if int_load {
                 let i32t = self.s.t.i32;
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
@@ -14421,6 +14440,13 @@ impl<'a> Lower<'a> {
                     x
                 }
             };
+            let x = match valid_ray {
+                Some(valid) => {
+                    let black = self.s.m.f32(0);
+                    self.s.m.select(c, valid, x, black)
+                }
+                None => x,
+            };
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats, rounded to nearest even by
                 // the memory unit (not by MODE, untested); integer formats would keep 16 bits.
@@ -14449,6 +14475,33 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// The water reflection pass writes radiance at table 1, entry 13 only for a valid ray; an
+    /// all-ones ray ID at entry 6 leaves that texel unwritten, and its aliased storage can still
+    /// hold bits of an earlier pass. Whether the texel at `args`' coordinates has a ray
+    /// (iceboerg00/larp-amd #720).
+    fn water_ray_valid(&mut self, c: usize, radiance: &Source, mut args: [V; 8]) -> Result<V, Why> {
+        let Source::Loaded { load, .. } = radiance else {
+            return Err("water radiance descriptor");
+        };
+        if self.table_place(radiance) != Some((1, 13 * 8)) {
+            return Err("water radiance table entry");
+        }
+        let param = self.scalar.get(load).ok_or("water reflection table load")?.param;
+        let Val::I32(base) = self.user(param, 0) else {
+            return Err("water reflection table");
+        };
+        let offset = self.s.m.i32(6 * 32);
+        let address = self.s.m.bin(c, Bin::Add, base, offset);
+        let index = self.heap_slot(RootType::Table, address, false);
+        args[0] = self.s.heap_handle(c, index, false, false, (2, 0x405));
+        let i32t = self.s.t.i32;
+        let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let result = self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args);
+        let id = self.s.m.extract(c, result, 0);
+        let no_ray = self.s.m.i32(u32::MAX);
+        Ok(self.s.m.cmp(c, pred::NE, id, no_ray))
     }
 
     /// Whether `inst` is an `image_load`/`image_load_mip` (non-d16) whose
@@ -16023,6 +16076,67 @@ impl<'a> Lower<'a> {
             self.s.m.set_phi(v, incoming);
         }
         Ok(())
+    }
+}
+
+/// DXIL wants one interpolation mode per signature row. A console pixel shader can read one
+/// element of a row per vertex (`AttributeAtVertex`, which needs `nointerpolation`) beside
+/// another it never reads, still declared linear; the validator then refuses the program
+/// (PS_RasterizeWaterVolumeExposedSurface, PS_RasterizeVehicleAir2WaterInterface). An element
+/// the program never reads takes the mode of the row's read elements: nothing it interpolates
+/// is seen, so the picture is the same (R25.31).
+fn align_unread_row_modes(inputs: &mut [crate::emit::container::SigElement]) {
+    for i in 0..inputs.len() {
+        let (e_row, e_kind, e_usage, e_interp, e_comp) =
+            (inputs[i].row, inputs[i].kind, inputs[i].usage, inputs[i].interp, inputs[i].comp);
+        let Some(row) = e_row else { continue };
+        if e_usage != 0 || e_kind != 0 || e_interp == 0 {
+            continue;
+        }
+        let mut modes = inputs
+            .iter()
+            .filter(|o| o.row == Some(row) && o.usage != 0 && o.interp != 0)
+            .map(|o| o.interp);
+        let Some(mode) = modes.next() else { continue };
+        if modes.any(|m| m != mode) || mode == e_interp {
+            continue;
+        }
+        // An integer element stays constant; a float one may take any mode.
+        if e_comp != 9 && mode != 1 {
+            continue;
+        }
+        inputs[i].interp = mode;
+    }
+}
+
+#[cfg(test)]
+mod row_mode_tests {
+    use super::align_unread_row_modes;
+    use crate::emit::container::SigElement;
+
+    fn el(row: u32, col: u8, interp: u8, usage: u8) -> SigElement {
+        let comp = if interp == 1 { 5 } else { 9 };
+        SigElement {
+            name: "TEXCOORD".into(), index: 0, kind: 0, comp, interp,
+            row: Some(row), col, cols: 1, usage, half: false,
+        }
+    }
+
+    #[test]
+    fn an_unread_element_takes_its_rows_mode() {
+        let mut s = [el(5, 3, 1, 1), el(5, 0, 2, 0), el(6, 0, 2, 0)];
+        align_unread_row_modes(&mut s);
+        assert_eq!([s[0].interp, s[1].interp, s[2].interp], [1, 1, 2]);
+    }
+
+    #[test]
+    fn read_elements_and_integers_keep_their_modes() {
+        let mut s = [el(2, 0, 1, 7), el(2, 3, 2, 1)];
+        align_unread_row_modes(&mut s);
+        assert_eq!([s[0].interp, s[1].interp], [1, 2]);
+        let mut s = [el(3, 0, 2, 1), el(3, 2, 1, 0)];
+        align_unread_row_modes(&mut s);
+        assert_eq!(s[1].interp, 1);
     }
 }
 

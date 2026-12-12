@@ -219,12 +219,30 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+/// The private data a placed host copy holds its heap by ([`hold`]).
+/// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+/// The heap `resource` holds ([`hold`]), as a raw pointer: a key only, not
+/// read through. `None` for a resource not placed in one of ours.
+pub(crate) fn heap_of(resource: &ID3D12Resource) -> Option<usize> {
+    let mut size = std::mem::size_of::<*mut std::ffi::c_void>() as u32;
+    let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: a plain query of a live object into a pointer-sized buffer; for
+    // an interface the host hands out a reference, released below.
+    unsafe { resource.GetPrivateData(&KEY, &mut size, Some(std::ptr::from_mut(&mut raw).cast())) }.ok()?;
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: the reference the query handed out.
+    drop(unsafe { windows::core::IUnknown::from_raw(raw) });
+    Some(raw as usize)
+}
+
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
@@ -273,7 +291,12 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
         // the title freed: their heaps stay with what is still placed in
         // them.
         let live = crate::regions::pool_ranges();
-        s.layouts.retain(|l| l.placement == placement && live.contains(&l.range));
+        let (kept, gone): (Vec<Layout>, Vec<Layout>) =
+            std::mem::take(&mut s.layouts).into_iter().partition(|l| l.placement == placement && live.contains(&l.range));
+        s.layouts = kept;
+        // Only a reset's: a range the title freed within this placement keeps
+        // its heaps to what is still placed in them, as before.
+        let_go::left_behind(gone.into_iter().filter(|l| l.placement != placement).flat_map(|l| l.heaps));
         s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
         if s.refused.contains(&(range.0, range.1, placement)) {
             return None;
@@ -561,23 +584,35 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             if !shares[i][j] {
                 continue;
             }
-            if is_shoreline_float_pair(&ones[i].desc, &ones[j].desc) {
+            let conflict = if tiled {
                 let common = common_bytes(&ones[i], &ones[j]);
-                if incompatible_float_alias((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common) {
-                    shares[i][j] = false;
-                    shares[j][i] = false;
-                    if tiled {
-                        // Detach the smaller member from shared guest page indices so
-                        // `tile_layout` allocates tiles using `shares` and never maps
-                        // it onto any tile occupied by its incompatible partner.
-                        let smaller = if ones[i].size <= ones[j].size { i } else { j };
-                        if !isolate_tiled.contains(&smaller) {
-                            isolate_tiled.push(smaller);
-                        }
+                incompatible_tiled_2d_pair((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common)
+            } else if is_shoreline_float_pair(&ones[i].desc, &ones[j].desc) {
+                let common = common_bytes(&ones[i], &ones[j]);
+                incompatible_float_alias((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common)
+            } else {
+                false
+            };
+            if conflict {
+                shares[i][j] = false;
+                shares[j][i] = false;
+                if tiled {
+                    // Detach the smaller member from shared guest page indices so
+                    // `tile_layout` allocates tiles using `shares` and never maps
+                    // it onto any tile occupied by its incompatible partner.
+                    let smaller = if ones[i].size <= ones[j].size { i } else { j };
+                    if !isolate_tiled.contains(&smaller) {
+                        isolate_tiled.push(smaller);
                     }
                 }
             }
         }
+    }
+    if tiled && !isolate_tiled.is_empty() {
+        tracing::info!(
+            isolated = isolate_tiled.len(),
+            "alias pool: isolated partially-overlapping cross-format 2D RT/UAV textures in tiled heap"
+        );
     }
     for i in isolate_tiled {
         pages_of[i].clear();
@@ -1035,6 +1070,44 @@ fn incompatible_float_alias(
     is_shoreline_float_pair(a, b)
 }
 
+/// In tiled mode, two partially-overlapping 2D textures with different DXGI
+/// formats where at least one is a multi-channel HDR float RT/UAV have
+/// incompatible opaque 64 KiB tile layouts on NVIDIA D3D12 (producing bright
+/// RGB/neon fringes when foreign bytes are sampled as HDR floats).
+fn incompatible_tiled_2d_pair(
+    (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
+    (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
+    common: u64,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+    if common >= bytes_a && common >= bytes_b {
+        return false;
+    }
+    if a.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || b.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        return false;
+    }
+    if a.Format == b.Format {
+        return false;
+    }
+    let rw = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let is_hdr_float_rw = |d: &D3D12_RESOURCE_DESC| {
+        (d.Flags & rw).0 != 0
+            && matches!(
+                d.Format,
+                DXGI_FORMAT_R11G11B10_FLOAT
+                    | DXGI_FORMAT_R16G16B16A16_FLOAT
+                    | DXGI_FORMAT_R32G32B32A32_FLOAT
+            )
+    };
+    is_hdr_float_rw(a) || is_hdr_float_rw(b)
+}
+
 /// Maximum host byte overlap allowed between two alias-pool members that share `common`
 /// console bytes, scaled to the smaller of each member's host size fraction.
 fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b: u64) -> u64 {
@@ -1046,7 +1119,7 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
 
 #[cfg(test)]
 mod overlap_tests {
-    use super::{allowed_overlap, incompatible_float_alias, tile_layout, PAGE};
+    use super::{allowed_overlap, incompatible_float_alias, incompatible_tiled_2d_pair, tile_layout, PAGE};
 
     #[test]
     fn shoreline_float_views_cannot_share_a_partial_allocation() {
@@ -1072,6 +1145,33 @@ mod overlap_tests {
         assert!(!incompatible_float_alias((&storage, full), (&mask, part), part));
         let sampled = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..target };
         assert!(!incompatible_float_alias((&storage, full), (&sampled, part), part));
+    }
+
+    #[test]
+    fn tiled_hdr_float_cross_format_pairs_cannot_partially_alias() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let hdr16 = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let r8 = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..hdr16
+        };
+        let full = 4 << 20;
+        let part = 1 << 20;
+        assert!(incompatible_tiled_2d_pair((&hdr16, full), (&r8, part), part));
+        assert!(incompatible_tiled_2d_pair((&r8, part), (&hdr16, full), part));
+        // Full overlap or same-format pairs are still allowed to share tiles.
+        assert!(!incompatible_tiled_2d_pair((&hdr16, full), (&r8, full), full));
+        assert!(!incompatible_tiled_2d_pair((&hdr16, full), (&hdr16, part), part));
+        // Non-HDR pairs are untouched.
+        let r16 = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16_UNORM, ..r8 };
+        assert!(!incompatible_tiled_2d_pair((&r8, full), (&r16, part), part));
     }
 
     #[test]
@@ -1242,3 +1342,187 @@ mod tiled_layout_tests {
         assert_eq!(reserved_desc(&buffer).Layout, buffer.Layout);
     }
 }
+
+/// The heaps a frame reset leaves behind, and the host slots that keep them.
+///
+/// At a frame reset (a change of the upscaler's mode, among others) the
+/// title ends every object of its pool and places the pool anew, and
+/// [`place`] lays out new heaps. An old heap is freed when the last host
+/// copy placed in it is ([`hold`]). What keeps copies past the lists that
+/// ran before the reset is host descriptor slots:
+/// `crate::descriptor::host` `HostHeap::kept` holds what a slot shows, so a shader that reads a slot the title left finds memory,
+/// and the title neither frees nor writes again some of the slots that
+/// showed its render targets. Measured on an 8 GB card at 2560x1440: of the
+/// first placement's copies, 55 (125 MB) were still shown by such slots
+/// minutes after the reset, and they kept its whole heap (342 MB); two
+/// changes left 1,098 MB of alias pool for one of 329 MB, past the card's
+/// budget. Once every list recorded before the reset has run, those slots
+/// are made null, as `crate::descriptor::view_slot_returning` does for a
+/// slot the title frees: the copies go, and the heap with the last of them.
+/// A read of such a slot then finds zeros, where before it found a target
+/// the title had ended. After #417's pass, which finds the copies by a
+/// table of its own; here a slot's resource names its heap
+/// itself ([`heap_of`]). `LARP_ALIAS_LET_GO=0` leaves the slots as they are.
+pub(crate) mod let_go {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use windows::Win32::Graphics::Direct3D12::ID3D12Heap;
+    use windows::core::{GUID, HRESULT, IUnknown, Interface};
+
+    /// Seconds after the reset at which the slots are looked at: lists
+    /// recorded before it may still be submitted for a while, and a slot
+    /// made from a record in between is caught by a later pass.
+    const AFTER: [u64; 6] = [2, 6, 12, 30, 60, 120];
+    /// Frames the submit thread must have begun since the reset (or the pass
+    /// before) before the submission a pass waits for is taken: lists
+    /// recorded before the reset are submitted after it (as
+    /// `crate::slotfree` waits before it gives a freed slot back).
+    const FRAMES: u64 = 3;
+
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_LET_GO"))
+    }
+
+    struct Left {
+        /// Each heap by its address, with whether the host destroyed it
+        /// (then the address is no longer its: never matched again).
+        heaps: Vec<(usize, Arc<AtomicBool>)>,
+        at: std::time::Instant,
+        frame: u64,
+        /// The last submission started once [`FRAMES`] frames had begun
+        /// since `frame`.
+        stamp: Option<u64>,
+        /// Passes done, of [`AFTER`].
+        passes: usize,
+    }
+
+    static LEFT: Mutex<Vec<Left>> = Mutex::new(Vec::new());
+
+    /// The heaps of layouts [`super::place`] let go: they stay with what is
+    /// still placed in them.
+    pub(super) fn left_behind(heaps: impl IntoIterator<Item = ID3D12Heap>) {
+        if !on() {
+            return;
+        }
+        let heaps: Vec<(usize, Arc<AtomicBool>)> = heaps
+            .into_iter()
+            .filter_map(|heap| {
+                let gone = Arc::new(AtomicBool::new(false));
+                Gone::attach(&heap, &gone).then(|| (heap.as_raw() as usize, gone))
+            })
+            .collect();
+        if heaps.is_empty() {
+            return;
+        }
+        LEFT.lock().unwrap_or_else(|e| e.into_inner()).push(Left {
+            heaps,
+            at: std::time::Instant::now(),
+            frame: crate::frame::current(),
+            stamp: None,
+            passes: 0,
+        });
+    }
+
+    /// Once a second (`crate::hostmem` `second`).
+    pub(crate) fn second() {
+        if !on() {
+            return;
+        }
+        let (frame, finished) = (crate::frame::current(), crate::host::finished());
+        let due: Vec<(std::collections::HashSet<usize>, u64)> = {
+            let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+            left.retain(|l| l.passes < AFTER.len() && l.heaps.iter().any(|(_, gone)| !gone.load(Ordering::Acquire)));
+            let mut due = Vec::new();
+            for l in left.iter_mut() {
+                if l.stamp.is_none() && frame >= l.frame + FRAMES {
+                    l.stamp = Some(crate::host::started());
+                }
+                if l.at.elapsed().as_secs() >= AFTER[l.passes] && l.stamp.is_some_and(|stamp| finished >= stamp) {
+                    let after = AFTER[l.passes];
+                    // The next pass waits anew, for what was recorded up to this one.
+                    (l.passes, l.frame, l.stamp) = (l.passes + 1, frame, None);
+                    let alive = l.heaps.iter().filter(|(_, gone)| !gone.load(Ordering::Acquire)).map(|(at, _)| *at).collect();
+                    due.push((alive, after));
+                }
+            }
+            due
+        };
+        for (heaps, after) in due {
+            let slots = crate::descriptor::unmake_placed_in(&heaps);
+            if slots > 0 {
+                tracing::info!(
+                    "alias pool: {after} s after the title placed its pool anew, {slots} host slots still showed a copy \
+                     in a heap it left behind: made null, the copies and the heap go (LARP_ALIAS_LET_GO=0 leaves them)"
+                );
+            }
+        }
+    }
+
+    /// Private data of a heap left behind, whose last release (the host's,
+    /// when it destroys the heap) marks it gone: a minimal COM object, as
+    /// `crate::hostmem`'s tags.
+    #[repr(C)]
+    struct Gone {
+        methods: &'static Methods,
+        refs: AtomicU32,
+        gone: Arc<AtomicBool>,
+    }
+
+    #[repr(C)]
+    struct Methods {
+        query: unsafe extern "system" fn(*mut std::ffi::c_void, *const GUID, *mut *mut std::ffi::c_void) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+        release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    }
+
+    static METHODS: Methods = Methods { query: Gone::query, add_ref: Gone::add_ref, release: Gone::release };
+    /// {3B7E9C41-2D58-4A06-B1F3-8C6E0D2A5F19}
+    const KEY: GUID = GUID::from_u128(0x3b7e_9c41_2d58_4a06_b1f3_8c6e_0d2a_5f19);
+
+    impl Gone {
+        /// Whether `heap` took it.
+        fn attach(heap: &ID3D12Heap, gone: &Arc<AtomicBool>) -> bool {
+            let tag = Box::into_raw(Box::new(Gone { methods: &METHODS, refs: AtomicU32::new(1), gone: gone.clone() }));
+            // SAFETY: a COM object of ours, its first field its method table;
+            // this reference is dropped below, the heap keeps its own.
+            let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
+            // SAFETY: a plain call on a live object.
+            unsafe { heap.SetPrivateDataInterface(&KEY, &unknown) }.is_ok()
+        }
+
+        unsafe extern "system" fn query(this: *mut std::ffi::c_void, iid: *const GUID, out: *mut *mut std::ffi::c_void) -> HRESULT {
+            if out.is_null() {
+                return windows::Win32::Foundation::E_POINTER;
+            }
+            // SAFETY: the caller's pointers; `this` is a live `Gone`.
+            unsafe {
+                if !iid.is_null() && *iid == IUnknown::IID {
+                    Gone::add_ref(this);
+                    *out = this;
+                    return windows::Win32::Foundation::S_OK;
+                }
+                *out = std::ptr::null_mut();
+            }
+            windows::Win32::Foundation::E_NOINTERFACE
+        }
+
+        unsafe extern "system" fn add_ref(this: *mut std::ffi::c_void) -> u32 {
+            // SAFETY: a live `Gone`.
+            unsafe { &*this.cast::<Gone>() }.refs.fetch_add(1, Ordering::Relaxed) + 1
+        }
+
+        unsafe extern "system" fn release(this: *mut std::ffi::c_void) -> u32 {
+            // SAFETY: a live `Gone`.
+            let left = unsafe { &*this.cast::<Gone>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+            if left == 0 {
+                // SAFETY: the last reference: made by `Box::into_raw` in `attach`.
+                let tag = unsafe { Box::from_raw(this.cast::<Gone>()) };
+                tag.gone.store(true, Ordering::Release);
+            }
+            left
+        }
+    }
+}
+

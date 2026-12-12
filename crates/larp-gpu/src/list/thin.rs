@@ -42,13 +42,13 @@
 //! ours or the title's own translate them is tried and chosen while the
 //! title runs ([`adapt`]).
 //!
-//! Translating threads: the logical processors less two, at most 8 (the
-//! best of 4, 8, 16 and 32 at a heavy spot; more contend inside
-//! translation).
+//! Translating threads default to half the logical processors, clamped to
+//! 2..=8. `LARP_THIN_THREADS=auto` tries 4, 6 and 8 where available.
+//! `LARP_THIN_LARGEST_FIRST=1` promotes lists with more untranslated chunks first.
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::draw::{IndexView, VertexView};
@@ -88,8 +88,10 @@ pub(crate) fn on() -> bool {
             tracing::warn!(asked = asked.as_deref(), "LARP_DEFER_LISTS asked for before the host device was made: off for this run");
             return false;
         }
+        if !start() {
+            return false;
+        }
         let _ = AUTO.set(auto);
-        start();
         true
     })
 }
@@ -102,23 +104,48 @@ static AUTO: OnceLock<bool> = OnceLock::new();
 /// `LARP_DEFER_LISTS=1`; as [`adapt`] decides with `auto`).
 static DEFERRING: AtomicBool = AtomicBool::new(true);
 static ADAPT: Mutex<Option<adapt::Adapt>> = Mutex::new(None);
+static WORKERS: OnceLock<Mutex<adapt::Workers>> = OnceLock::new();
+static ACTIVE: AtomicUsize = AtomicUsize::new(MOST_THREADS);
+static PARKED: Condvar = Condvar::new();
 
 fn deferring() -> bool {
     DEFERRING.load(Relaxed)
 }
 
-/// A frame the title presented (`crate::host`'s meter): with
-/// `LARP_DEFER_LISTS=auto`, tells [`adapt`], which may switch who translates.
+/// A frame the title presented (`crate::host`'s meter).
 pub(crate) fn frame(now: std::time::Instant) {
-    if !AUTO.get().copied().unwrap_or(false) {
+    let auto = AUTO.get().copied().unwrap_or(false);
+    let workers = WORKERS.get();
+    if !auto && workers.is_none() {
         return;
     }
+    let drawn = crate::draw::drawn();
+    let steady = !auto || adapt_deferral(now, drawn);
+    if let Some(workers) = workers {
+        set_active(held(workers).frame(now, drawn, steady));
+    }
+}
+
+fn set_active(active: usize) {
+    if active == ACTIVE.load(Relaxed) {
+        return;
+    }
+    let ready = held(&READY);
+    ACTIVE.store(active, Relaxed);
+    drop(ready);
+    // Inactive workers must never take a notify_one meant for a translator.
+    WORK.notify_all();
+    PARKED.notify_all();
+    tracing::debug!(active, "deferred lists: changed active translator count");
+}
+
+fn adapt_deferral(now: std::time::Instant, drawn: u64) -> bool {
     let mut adapt = held(&ADAPT);
     let adapt = adapt.get_or_insert_with(|| {
         tracing::info!("deferred lists (auto): trying threads of ours and the title's own in turn");
         adapt::Adapt::new(now)
     });
-    let verdict = adapt.frame(now, crate::draw::drawn());
+    let verdict = adapt.frame(now, drawn);
     DEFERRING.store(adapt.defer(), Relaxed);
     if let Some(v) = verdict {
         tracing::info!(
@@ -131,6 +158,7 @@ pub(crate) fn frame(now: std::time::Instant) {
             adapt::HOLD.as_secs(),
         );
     }
+    adapt.steady_deferral()
 }
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -572,20 +600,17 @@ impl Recording {
                         };
                         self.done.store(true, Release);
                         drop(inner);
+                        if wake {
+                            self.moved.notify_all();
+                        }
                         give_back(kept);
                         if !refs.is_empty() {
                             release_refs(refs);
                         }
-                        if wake {
-                            self.moved.notify_all();
-                        }
                         let Some(next_chunk) = next_chunk else {
                             return;
                         };
-                        prev = Some((next_chunk, false));
-                        // Re-enter with `next_chunk` already popped below.
-                        let (c, _) = prev.take().unwrap();
-                        (c, false)
+                        (next_chunk, false)
                     } else {
                         let next_chunk = inner.chunks.pop_front();
                         if next_chunk.is_none() {
@@ -668,37 +693,36 @@ thread_local! {
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn threads() -> usize {
-    if let Ok(raw) = std::env::var("LARP_THIN_THREADS")
-        && let Ok(n) = raw.trim().parse::<usize>()
-        && n >= 1
-    {
-        return n.min(MOST_THREADS);
-    }
-    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-    // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
-    // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
-    // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
-    // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
-    // keeps both title and translator threads off each other's cores.
-    (cpus / 2).clamp(2, 8)
+fn pool() -> adapt::Pool {
+    static POOL: OnceLock<adapt::Pool> = OnceLock::new();
+    *POOL.get_or_init(|| {
+        let threads = std::env::var("LARP_THIN_THREADS").ok();
+        let cores = std::env::var("LARP_THIN_CORES").ok();
+        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let mut pool = adapt::Pool::new(
+            threads.as_deref().or(Some("auto")),
+            cores.as_deref(),
+            cpus,
+            crate::host::effective_frame_threads(),
+        );
+        pool.size = pool.size.min(MOST_THREADS);
+        pool
+    })
 }
 
-fn start() {
-    let n = threads();
+fn start() -> bool {
+    let pool = pool();
     let boost_prio = !matches!(
         std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
         Some("0" | "normal" | "off" | "NORMAL" | "OFF")
     );
-    let fast_cores = matches!(
-        std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
-        Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
-    );
-    for i in 0..n {
+    let mut spawned = 0;
+    for _ in 0..pool.size {
+        let i = spawned;
         let worker = move || {
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
-            if fast_cores {
+            if pool.fast {
                 crate::host::frame_thread();
             }
             if boost_prio {
@@ -715,6 +739,10 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
+                        if pool.auto && i >= ACTIVE.load(Relaxed) {
+                            ready = PARKED.wait(ready).unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
                         if let Some(r) = ready.pop_front() {
                             break r;
                         }
@@ -726,14 +754,28 @@ fn start() {
         };
         if let Err(e) = std::thread::Builder::new().name(format!("larp-list-{i}")).spawn(worker) {
             tracing::warn!(error = %e, "deferred lists: a thread less to translate them");
+        } else {
+            spawned += 1;
+        }
+    }
+    if spawned == 0 {
+        return false;
+    }
+    if pool.auto && spawned >= 4 {
+        let limit = spawned & !1;
+        set_active(limit);
+        if limit > 4 {
+            let _ = WORKERS.set(Mutex::new(adapt::Workers::new(limit)));
         }
     }
     tracing::info!(
-        threads = n,
+        threads = spawned,
+        auto_threads = WORKERS.get().is_some(),
         priority = if boost_prio { "above_normal" } else { "normal" },
-        cores = if fast_cores { "fast" } else { "all" },
+        cores = if pool.fast { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
+    true
 }
 
 /// The front of a title list whose calls are written down.
@@ -783,6 +825,78 @@ pub(crate) fn submitted_as(this: This) -> This {
     }
 }
 
+struct ReadyBatch<'a> {
+    pending: &'a [Arc<Recording>],
+    positions: std::collections::HashMap<*const Recording, usize>,
+}
+
+impl<'a> ReadyBatch<'a> {
+    fn new(pending: &'a mut [Arc<Recording>], largest_first: bool) -> Self {
+        if largest_first && pending.len() > 1 {
+            // Workers advance translated during the sort. Snapshot each key once,
+            // before locking READY. Submission order lives separately in slots.
+            pending.sort_by_cached_key(|rec| {
+                let handed = rec.handed.load(Relaxed);
+                std::cmp::Reverse(handed.saturating_sub(rec.translated.load(Relaxed)))
+            });
+        }
+        let mut positions = std::collections::HashMap::new();
+        if pending.len() > 8 {
+            positions.reserve(pending.len());
+            for (i, rec) in pending.iter().enumerate() {
+                positions.entry(Arc::as_ptr(rec)).or_insert(i);
+            }
+        }
+        Self { pending, positions }
+    }
+
+    fn position(&self, rec: &Arc<Recording>) -> Option<usize> {
+        if self.positions.is_empty() {
+            self.pending.iter().position(|r| Arc::ptr_eq(r, rec))
+        } else {
+            self.positions.get(&Arc::as_ptr(rec)).copied()
+        }
+    }
+
+    fn promote(&self, queue: &Mutex<VecDeque<Arc<Recording>>>) -> Option<Arc<Recording>> {
+        if self.pending.len() == 1 {
+            return self.claim(&mut held(queue));
+        }
+        let mut promoted: smallvec::SmallVec<[Option<Arc<Recording>>; 8]> =
+            smallvec::smallvec![None; self.pending.len()];
+        let mut ready = held(queue);
+        if ready.is_empty() {
+            return None;
+        }
+        // A recording is scheduled once, even if the submission names it twice.
+        // Only move entries found in READY. A worker may own any of the others.
+        for _ in 0..ready.len() {
+            let rec = ready.pop_front().unwrap();
+            if let Some(i) = self.position(&rec)
+                && !rec.done()
+                && promoted[i].is_none()
+            {
+                promoted[i] = Some(rec);
+            } else {
+                ready.push_back(rec);
+            }
+        }
+        let mut ordered = promoted.into_iter().flatten();
+        let first = ordered.next();
+        for rec in ordered.rev() {
+            ready.push_front(rec);
+        }
+        first
+    }
+
+    fn claim(&self, ready: &mut VecDeque<Arc<Recording>>) -> Option<Arc<Recording>> {
+        let i = ready
+            .iter()
+            .position(|r| self.position(r).is_some() && !r.done())?;
+        ready.remove(i)
+    }
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 ///
@@ -814,64 +928,30 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     if !pending.is_empty() {
-        // Promote every queued recording in this blocking submission to the
-        // front of `READY` (preserving batch order) and immediately claim one
-        // for this thread if available.
-        let mut first_claimed: Option<Arc<Recording>> = None;
-        {
-            let mut ready = held(&READY);
-            if !ready.is_empty() {
-                let mut promoted: Vec<Arc<Recording>> = Vec::new();
-                for rec in &pending {
-                    if !rec.done()
-                        && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec))
-                        && let Some(r) = ready.remove(pos)
-                    {
-                        promoted.push(r);
-                    }
-                }
-                if let Some((first, rest)) = promoted.split_first() {
-                    first_claimed = Some(first.clone());
-                    for r in rest.iter().rev() {
-                        ready.push_front(r.clone());
-                    }
-                }
-            }
-        }
-        if let Some(rec) = first_claimed {
+        static LARGEST_FIRST: OnceLock<bool> = OnceLock::new();
+        let largest_first = LARGEST_FIRST.get_or_init(|| crate::renderopt::local_default("LARP_THIN_LARGEST_FIRST"));
+        let batch = ReadyBatch::new(&mut pending, *largest_first);
+        if let Some(rec) = batch.promote(&READY) {
             rec.run_guarded();
         }
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
-        loop {
-            pending.retain(|r| !r.done());
-            if pending.is_empty() {
-                break;
-            }
-            let claimed = {
-                let mut ready = held(&READY);
-                let mut found = None;
-                for rec in &pending {
-                    if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
-                        found = ready.remove(pos);
-                        break;
-                    }
+        for target in batch.pending {
+            while !target.done() {
+                let claimed = batch.claim(&mut held(&READY));
+                if let Some(rec) = claimed {
+                    rec.run_guarded();
+                    continue;
                 }
-                found
-            };
-            if let Some(rec) = claimed {
-                rec.run_guarded();
-                continue;
-            }
-            // All remaining recordings are actively running on `larp-list-*`
-            // threads; wait briefly on the first one.
-            let target = &pending[0];
-            let inner = held(&target.inner);
-            if !target.done() {
-                target.waiters.fetch_add(1, AcqRel);
-                let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
-                target.waiters.fetch_sub(1, Release);
-                drop(res);
+                let inner = held(&target.inner);
+                if !target.done() {
+                    target.waiters.fetch_add(1, AcqRel);
+                    let res = target
+                        .moved
+                        .wait_timeout(inner, std::time::Duration::from_millis(1));
+                    target.waiters.fetch_sub(1, Release);
+                    drop(res);
+                }
             }
         }
     }
@@ -922,7 +1002,7 @@ static LOCKS: [[Shard; SHARDS]; TABLES] = [const { [const { Shard(std::sync::RwL
 /// the others.
 fn lanes() -> usize {
     static LANES: OnceLock<usize> = OnceLock::new();
-    *LANES.get_or_init(|| threads().min(MOST_THREADS) + 1)
+    *LANES.get_or_init(|| pool().size + 1)
 }
 
 thread_local! {
@@ -1685,6 +1765,80 @@ const MINE: [(usize, *const ()); 56] = [
     (73, super::ignored_state as *const ()),
     (124, super::ignored_state as *const ()),
 ];
+
+#[cfg(test)]
+mod ready_tests {
+    use super::*;
+
+    #[test]
+    fn promotion_preserves_batch_order_and_unrelated_work() {
+        let records: Vec<_> = (0..12).map(|i| Arc::new(Recording::new(i))).collect();
+        let items = |ids: &[usize]| ids.iter().map(|&i| records[i].clone()).collect::<Vec<_>>();
+        records[1].done.store(true, Release);
+        records[2].handed.store(2, Release);
+        records[2].translated.store(1, Release);
+        held(&records[2].inner).scheduled = true;
+        records[3].handed.store(2, Release);
+        records[3].translated.store(1, Release);
+        for size in [6, 11] {
+            let mut pending = items(&[1, 2, 4, 3, 4, 5, 6, 7, 8, 9, 10][..size]);
+            let batch = ReadyBatch::new(&mut pending, false);
+            let queue = Mutex::new(VecDeque::from(items(&[0, 5, 11, 3, 4])));
+            assert!(Arc::ptr_eq(&batch.promote(&queue).unwrap(), &records[4]));
+            let mut ready = held(&queue);
+            assert_eq!(
+                ready.iter().map(|r| r.kind).collect::<Vec<_>>(),
+                [3, 5, 0, 11]
+            );
+            assert!(Arc::ptr_eq(&ready.pop_front().unwrap(), &records[3]));
+            assert!(Arc::ptr_eq(&batch.claim(&mut ready).unwrap(), &records[5]));
+            assert!(batch.claim(&mut ready).is_none());
+            assert_eq!(ready.iter().map(|r| r.kind).collect::<Vec<_>>(), [0, 11]);
+            assert!(held(&records[2].inner).scheduled);
+            assert!(!records[2].done() && !records[3].done());
+        }
+    }
+
+    #[test]
+    fn largest_first_uses_remaining_chunks_keeps_ties_stable_and_claims_duplicates_once() {
+        let records: Vec<_> = (0..6).map(|i| Arc::new(Recording::new(i))).collect();
+        let items = |ids: &[usize]| ids.iter().map(|&i| records[i].clone()).collect::<Vec<_>>();
+        records[1].handed.store(10, Release);
+        records[1].translated.store(9, Release);
+        records[2].handed.store(3, Release);
+        records[3].handed.store(5, Release);
+        records[3].translated.store(2, Release);
+        records[4].handed.store(6, Release);
+        records[5].handed.store(20, Release);
+        for size in [6, 9] {
+            let mut pending = items(&[1, 3, 4, 2, 4, 5, 1, 2, 3][..size]);
+            let batch = ReadyBatch::new(&mut pending, true);
+            let queue = Mutex::new(VecDeque::from(items(&[0, 2, 1, 4, 3])));
+            assert!(Arc::ptr_eq(&batch.promote(&queue).unwrap(), &records[4]));
+            let mut ready = held(&queue);
+            assert_eq!(ready.iter().map(|r| r.kind).collect::<Vec<_>>(), [3, 2, 1, 0]);
+            for i in [3, 2, 1] {
+                assert!(Arc::ptr_eq(&batch.claim(&mut ready).unwrap(), &records[i]));
+            }
+            assert!(batch.claim(&mut ready).is_none());
+            assert_eq!(ready.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_busy_recording_is_claimed_only_after_it_is_queued() {
+        let mut pending = [Arc::new(Recording::new(0))];
+        let batch = ReadyBatch::new(&mut pending, true);
+        let queue = Mutex::new(VecDeque::new());
+        assert!(batch.promote(&queue).is_none());
+        held(&queue).push_back(batch.pending[0].clone());
+        assert!(Arc::ptr_eq(
+            &batch.claim(&mut held(&queue)).unwrap(),
+            &batch.pending[0]
+        ));
+        assert!(held(&queue).is_empty());
+    }
+}
 
 #[cfg(test)]
 mod pool_tests {
