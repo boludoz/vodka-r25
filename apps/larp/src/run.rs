@@ -277,6 +277,10 @@ pub fn run(
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    // Must run BEFORE `crate::weather::install` (checks `Weather_UpdatePerFrame`
+    // entry bytes before sov87 detours it; #5574/#5618).
+    crate::hooks::weather_rain(&hash, image.base());
+    crate::weather::install(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -295,18 +299,11 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
-    // Start #4458 zero-detour weather fix worker (joins before image unmaps).
-    let _weather_fix = crate::weather::start(
-        &hash,
-        image.base(),
-        larp_hle::runtime::title().storage.clone(),
-    );
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
-    drop(_weather_fix);
     println!("title exited with {code}");
     Ok(())
 }

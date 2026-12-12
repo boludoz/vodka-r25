@@ -2134,6 +2134,23 @@ extern "system" fn settings_asked(manager: usize) -> u64 {
     original(manager)
 }
 
+/// Places the calendar rain sky & coverage fixes (`LARP_WEATHER_RAIN_SKY`,
+/// `LARP_WEATHER_RAIN_LINEAR`; `larp_hle::weather`, #5574/#5618) in the image
+/// at `base`. Must be called BEFORE `crate::weather::install` because it checks
+/// `Weather_UpdatePerFrame`'s original entry bytes before `sov87` detours it.
+pub fn weather_rain(blake3_hex: &str, base: usize) {
+    if !larp_hle::weather::wanted() {
+        return;
+    }
+    let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather_rain.as_ref()) else {
+        tracing::warn!("hook: none for this build (weather rain): the rain switches are off");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet.
+    unsafe { larp_hle::weather::install(w, base) };
+}
+
 /// `pass_rain_collision_render_prepare_q` as it was.
 static RAIN_PREPARE: AtomicUsize = AtomicUsize::new(0);
 
