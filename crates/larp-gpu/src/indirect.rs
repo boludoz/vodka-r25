@@ -71,7 +71,7 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+static const uint SPLIT = 4;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -471,8 +471,12 @@ fn validate_layout(
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+/// and the bytes between them. Four parts hold the final gather at every
+/// render size the layer gives: 8 groups for each 16x16 tile are 153,920 at
+/// 2960x1664 and 259,200 at 3840x2160, and a record over what the parts
+/// hold runs its first 65,535 groups alone (the clamp), so the tiles after
+/// them keep what they showed before.
+pub(crate) const SPLIT: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -908,5 +912,37 @@ mod tests {
             panic!("indirect SOURCE failed to compile ({e}): {msg:?}");
         }
         assert!(code.is_some());
+    }
+
+    fn split_parts(given: u32) -> [u32; SPLIT as usize] {
+        let x = if given <= SPLIT * PART { given } else { given.min(PART) };
+        std::array::from_fn(|part| x.saturating_sub(part as u32 * PART).min(PART))
+    }
+
+    #[test]
+    fn shader_splits_as_the_host_executes() {
+        assert!(SOURCE.contains(&format!("static const uint SPLIT = {SPLIT};")));
+        assert!(SOURCE.contains(&format!("given.x <= SPLIT * {PART}u")));
+        assert!(SOURCE.contains(&format!("min(groups.x - before, {PART}u)")));
+    }
+
+    #[test]
+    fn parts_hold_the_final_gather_at_every_render_size() {
+        for (width, height) in [(2560, 1440), (2960, 1664), (3840, 2160), (3440, 1440), (5120, 1440)] {
+            let groups = (width / 16) * (height / 16) * 8;
+            assert!(groups <= SPLIT * PART, "{width}x{height}: {groups} groups");
+        }
+    }
+
+    #[test]
+    fn every_group_runs_once_while_the_parts_hold_the_dispatch() {
+        for given in [0, 1, PART, PART + 1, 131_070, 131_071, 153_920, 259_200, SPLIT * PART] {
+            let parts = split_parts(given);
+            assert_eq!(parts.iter().sum::<u32>(), given);
+            assert!(parts.iter().all(|&x| x <= PART));
+            assert!(parts.windows(2).all(|pair| pair[1] == 0 || pair[0] == PART), "{given}: {parts:?}");
+        }
+        let parts = split_parts(SPLIT * PART + 1);
+        assert_eq!((parts[0], parts[1..].iter().sum::<u32>()), (PART, 0));
     }
 }

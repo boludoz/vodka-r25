@@ -357,7 +357,12 @@ pub mod conv {
         }
 
         pub fn process(&mut self, input: &[f32; BLOCK], gains: [f32; 2], output: &mut [f32]) {
-            self.fft_re[..BLOCK].copy_from_slice(&input[..BLOCK]);
+            // A sample that is not finite is silence: once in the spectra ring
+            // it would turn every output sample to NaN for as many blocks as the
+            // response has partitions (#5132).
+            for (dst, &s) in self.fft_re[..BLOCK].iter_mut().zip(input) {
+                *dst = if s.is_finite() { s } else { 0.0 };
+            }
             self.fft_re[BLOCK..].fill(0.0);
             self.fft_im.fill(0.0);
 
@@ -451,6 +456,33 @@ pub mod conv {
                     "block {i}, sample {j}"
                 );
             }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn non_finite_input_is_silence() {
+        let mut ir = vec![0.0f32; 2 * N];
+        ir[2 * 4] = 1.0;
+        ir[N + 2 * 7] = 0.5;
+        let mut dirty = Convolver::new(&ir).unwrap();
+        let mut clean = Convolver::new(&ir).unwrap();
+
+        let mut input = [0.0f32; BLOCK];
+        input[0] = 1.0;
+        input[100] = 0.25;
+        let mut bad = input;
+        bad[7] = f32::NAN;
+        bad[8] = f32::INFINITY;
+        bad[9] = f32::NEG_INFINITY;
+        let zeros = [0.0f32; BLOCK];
+        let (mut a, mut b) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        let blocks = [(&bad, &input), (&zeros, &zeros), (&zeros, &zeros), (&zeros, &zeros)];
+        for (block, (d, c)) in blocks.into_iter().enumerate() {
+            dirty.process(d, [1.0, 1.0], &mut a);
+            clean.process(c, [1.0, 1.0], &mut b);
+            assert!(a.iter().all(|s| s.is_finite()), "block {block}: not finite");
+            assert_eq!(a, b, "block {block}");
         }
     }
 }
