@@ -98,8 +98,13 @@ fn used_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
-/// What the host disk under `dir` has free (unlimited if unknown).
-pub(crate) fn disk_free(dir: &Path) -> u64 {
+/// Interprets `GetDiskFreeSpaceExW`: a failed query is unknown, not unlimited (larp #5065).
+fn disk_free_result(ok: i32, free: u64) -> Option<u64> {
+    (ok != 0).then_some(free)
+}
+
+/// What the host disk under `dir` has free, or `None` when it cannot be queried.
+pub(crate) fn disk_free(dir: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0;
@@ -113,10 +118,7 @@ pub(crate) fn disk_free(dir: &Path) -> u64 {
             null,
         )
     };
-    if ok != 0 {
-        return free;
-    }
-    u64::MAX
+    disk_free_result(ok, free)
 }
 
 fn space() -> SpaceInfo {
@@ -125,7 +127,7 @@ fn space() -> SpaceInfo {
     let free = title.storage_bytes.saturating_sub(used);
     SpaceInfo {
         // Writable now: the quota's rest, as far as the host disk allows.
-        available_free: free.min(disk_free(&title.storage)),
+        available_free: free.min(disk_free(&title.storage).unwrap_or(0)),
         total_free: free,
         used,
         total: title.storage_bytes,

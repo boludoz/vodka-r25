@@ -180,30 +180,20 @@ pub fn run(
             match selected {
                 SelectedPrompts::Auto => {
                     let at_start = if larp_hle::modules::gameinput::playstation::connected() {
-                        Some(Style::PlayStation)
+                        Style::PlayStation
                     } else if larp_hle::modules::gameinput::xinput_connected() {
-                        None
+                        Style::Xbox
                     } else if mnk::enabled() {
-                        Some(Style::KeyCaps)
+                        Style::KeyCaps
                     } else {
-                        None
+                        Style::Xbox
                     };
-                    let pick: larp_game::prompts::hook::Pick = Box::new(move || {
-                        use larp_hle::modules::gameinput::LastInput;
-                        match larp_hle::modules::gameinput::last_input() {
-                            None => at_start,
-                            Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
-                            Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
-                            Some(LastInput::Pad) => None,
-                        }
-                    });
                     // SAFETY: image is mapped and no title threads run yet.
                     match unsafe {
                         larp_game::prompts::hook::install(
                             &image,
                             b.key_prompts,
-                            vec![Style::KeyCaps, Style::PlayStation],
-                            pick,
+                            larp_game::prompts::hook::Mode::Dynamic(at_start),
                         )
                     } {
                         Ok(()) => println!("prompts        live auto (KBM / PlayStation / Xbox): hook placed"),
@@ -214,11 +204,15 @@ pub fn run(
                     let label = match style {
                         Style::PlayStation => "PlayStation symbols",
                         Style::KeyCaps => "Keyboard key caps",
+                        Style::Xbox => "Xbox symbols",
                     };
-                    let pick: larp_game::prompts::hook::Pick = Box::new(move || Some(style));
                     // SAFETY: image is mapped and no title threads run yet.
                     match unsafe {
-                        larp_game::prompts::hook::install(&image, b.key_prompts, vec![style], pick)
+                        larp_game::prompts::hook::install(
+                            &image,
+                            b.key_prompts,
+                            larp_game::prompts::hook::Mode::Fixed(style),
+                        )
                     } {
                         Ok(()) => println!("prompts        {label}: hook placed"),
                         Err(refused) => println!("prompts        {label}: {refused}"),
@@ -283,7 +277,6 @@ pub fn run(
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
-    crate::weather::install(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -302,11 +295,18 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Start #4458 zero-detour weather fix worker (joins before image unmaps).
+    let _weather_fix = crate::weather::start(
+        &hash,
+        image.base(),
+        larp_hle::runtime::title().storage.clone(),
+    );
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    drop(_weather_fix);
     println!("title exited with {code}");
     Ok(())
 }

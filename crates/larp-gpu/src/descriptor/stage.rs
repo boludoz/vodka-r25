@@ -977,10 +977,10 @@ impl Drop for Kept {
     /// resource, so a returned staging slot never retains a dangling
     /// descriptor to a destroyed host resource.
     fn drop(&mut self) {
-        if self.staged.resource.is_some()
+        if let Some(resource) = &self.staged.resource
             && let Some(heap) = heap()
         {
-            super::host::null_for(&self.view, cpu(heap, self.staged.slot));
+            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + self.staged.slot, 0);
         }
     }

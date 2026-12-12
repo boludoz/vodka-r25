@@ -22,7 +22,16 @@ const DEFINE_SPRITE: u16 = 39;
 const PLACE_OBJECT_3: u16 = 70;
 const SYMBOL_CLASS: u16 = 76;
 const EXPORT_ASSETS: u16 = 56;
+const IMPORT_ASSETS: u16 = 57;
+const IMPORT_ASSETS_2: u16 = 71;
+/// The tags whose body starts with the id of the character they define:
+/// shapes, morph shapes, bitmaps, fonts, texts, edit texts, sounds,
+/// buttons, sprites, video streams and binary data.
+const DEFINES: &[u16] = &[
+    2, 6, 7, 10, 11, 14, 20, 21, 22, 32, 33, 34, 35, 36, 37, 39, 46, 48, 60, 75, 83, 84, 87, 90, 91,
+];
 const DO_ABC: u16 = 82;
+const SHAPE_TAGS: [u16; 4] = [2, 22, 32, 83];
 
 /// A tag header's length field when the real length follows as a `u32`.
 const LONG_TAG: u16 = 0x3F;
@@ -176,10 +185,15 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
 }
 
 /// The tags in `range` of `bytes`, up to and including the first end tag.
-/// `None` when a tag runs past the range.
+/// `None` when `range` is out of bounds, a tag runs past the range, or no
+/// valid zero-length end tag appears in the range (larp #5233).
 fn tags(bytes: &[u8], range: Range<usize>) -> Option<Vec<Tag>> {
+    if range.start > range.end || range.end > bytes.len() {
+        return None;
+    }
     let mut found = Vec::new();
     let mut at = range.start;
+    let mut ended = false;
     while at < range.end {
         let head = u16_at(bytes, at)?;
         let code = head >> 6;
@@ -197,11 +211,15 @@ fn tags(bytes: &[u8], range: Range<usize>) -> Option<Vec<Tag>> {
             body: body..end,
         });
         if code == END {
+            if body != end {
+                return None;
+            }
+            ended = true;
             break;
         }
         at = end;
     }
-    Some(found)
+    ended.then_some(found)
 }
 
 /// The placements among `tags` of `bytes`, frame by frame. `None` when a
@@ -358,14 +376,7 @@ impl<'a> Movie<'a> {
     pub fn classes(&self) -> Option<Vec<(u16, &'a [u8])>> {
         let mut found = Vec::new();
         for body in self.bodies(SYMBOL_CLASS) {
-            let mut rest = body.get(2..)?;
-            for _ in 0..u16_at(body, 0)? {
-                let id = u16_at(rest, 0)?;
-                let named = rest.get(2..)?;
-                let end = named.iter().position(|&byte| byte == 0)?;
-                found.push((id, named.get(..end)?));
-                rest = named.get(end + 1..)?;
-            }
+            found.extend(name_table(body)?);
         }
         Some(found)
     }
@@ -410,15 +421,29 @@ impl<'a> Movie<'a> {
         found.next().is_none().then_some(body)
     }
 
-    /// The highest character id the movie defines or names in a class or
-    /// export table.
+    /// The highest character id the movie defines, imports, or names in a
+    /// class or export table. `None` when a table is cut short.
     fn highest_character(&self) -> Option<u16> {
         let defined = self
             .tags
             .iter()
-            .filter(|tag| matches!(tag.code, DEFINE_SHAPE_3 | DEFINE_SPRITE | DEFINE_BUTTON | DEFINE_BUTTON_2))
+            .filter(|tag| DEFINES.contains(&tag.code))
             .filter_map(|tag| u16_at(self.bytes.get(tag.body.clone())?, 0));
-        let named = self.classes()?.into_iter().map(|(id, _)| id);
+        let mut named = Vec::new();
+        for tag in &self.tags {
+            let body = self.bytes.get(tag.body.clone())?;
+            let table = match tag.code {
+                SYMBOL_CLASS | EXPORT_ASSETS => body,
+                // A URL, then (for the second form) two reserved bytes.
+                IMPORT_ASSETS | IMPORT_ASSETS_2 => {
+                    let url = body.iter().position(|&byte| byte == 0)? + 1;
+                    let reserved = if tag.code == IMPORT_ASSETS_2 { 2 } else { 0 };
+                    body.get(url + reserved..)?
+                }
+                _ => continue,
+            };
+            named.extend(name_table(table)?.into_iter().map(|(id, _)| id));
+        }
         Some(defined.chain(named).max().unwrap_or(0))
     }
 
@@ -447,14 +472,18 @@ impl<'a> Movie<'a> {
             let mut sprite = body.to_vec();
             let mut renamed: HashMap<u16, u16> = HashMap::new();
             for tag in tags(body, 4..body.len())? {
+                // The character is read from the placement's own body, as
+                // `placements` reads it, never from the tag after it.
+                let own = body.get(tag.body.clone())?;
                 let at = match tag.code {
-                    PLACE_OBJECT => tag.body.start,
-                    PLACE_OBJECT_2 if body.get(tag.body.start)? & PLACE_NAMES_CHARACTER != 0 => tag.body.start + 3,
+                    PLACE_OBJECT => 0,
+                    PLACE_OBJECT_2 if own.first()? & PLACE_NAMES_CHARACTER != 0 => 3,
                     PLACE_OBJECT_2 => continue,
                     PLACE_OBJECT_3 | DEFINE_BUTTON | DEFINE_BUTTON_2 => return None,
                     _ => continue,
                 };
-                let shape = u16_at(body, at)?;
+                let shape = u16_at(own, at)?;
+                let at = tag.body.start + at;
                 let new = match renamed.get(&shape) {
                     Some(&new) => new,
                     None => {
@@ -502,6 +531,169 @@ impl<'a> Movie<'a> {
         out.get_mut(4..8)?.copy_from_slice(&len);
         Some(out)
     }
+
+    /// The body of the first top-level tag with `code`, if any.
+    #[must_use]
+    pub fn tag_body(&self, code: u16) -> Option<&'a [u8]> {
+        self.bodies(code).next()
+    }
+
+    /// Copies `self`, adding one multi-frame `DefineSprite` per still icon
+    /// matching `icon_prefix<N>` (`N < 64`), with one frame per movie in
+    /// `variants` (only copying shapes that differ from `self`), exported
+    /// under `live_prefix<N>` alongside the `DoABC` tag from `build_abc`.
+    /// Returns `(movie_bytes, exported_mask, exported_count, skipped_numbers)`.
+    #[must_use]
+    pub fn with_multiframe_sprites<'b>(
+        &self,
+        variants: &[Option<&Movie<'b>>],
+        icon_prefix: &[u8],
+        live_prefix: &[u8],
+        build_abc: impl FnOnce(&[&[u8]]) -> Option<Vec<u8>>,
+    ) -> Option<(Vec<u8>, u64, usize, Vec<u32>)> {
+        let base_shapes = shape_map(self);
+        let var_shapes: Vec<_> =
+            variants.iter().map(|v| v.map(shape_map).unwrap_or_default()).collect();
+        let mut sprites = HashMap::new();
+        for t in &self.tags {
+            if t.code == DEFINE_SPRITE
+                && let Some(b) = self.bytes.get(t.body.clone())
+                && let Some(id) = u16_at(b, 0)
+            {
+                sprites.insert(id, b);
+            }
+        }
+        let (mut seen, mut icons) = (0u64, Vec::new());
+        for (id, name) in self.classes()? {
+            if let Some(n) = name
+                .strip_prefix(icon_prefix)
+                .and_then(|d| std::str::from_utf8(d).ok()?.parse::<u32>().ok())
+                && n < u64::BITS
+                && seen & (1 << n) == 0
+            {
+                seen |= 1 << n;
+                icons.push((n, id));
+            }
+        }
+        let mut next_id = (!icons.is_empty())
+            .then(|| self.highest_character())??
+            .checked_add(1)?;
+        let mut alloc = || {
+            let id = next_id;
+            next_id = next_id.checked_add(1)?;
+            Some(id)
+        };
+        let (mut added, mut exported, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
+        let mut caches: Vec<HashMap<u16, u16>> = vec![HashMap::new(); variants.len()];
+        let frame_count = u16::try_from(variants.len()).ok()?;
+        for &(number, sprite_id) in &icons {
+            let Some(places) = sprites.get(&sprite_id).and_then(|b| first_frame_places(b)) else {
+                skipped.push(number);
+                continue;
+            };
+            let new_id = alloc()?;
+            let mut sp = [new_id.to_le_bytes(), frame_count.to_le_bytes()].concat();
+            for (i, (shapes, cache)) in var_shapes.iter().zip(&mut caches).enumerate() {
+                if i > 0 {
+                    for &(_, depth, ..) in &places {
+                        push_tag(&mut sp, REMOVE_OBJECT_2, &depth.to_le_bytes())?;
+                    }
+                }
+                for &(code, _, off, pbody) in &places {
+                    let sid = u16_at(pbody, off)?;
+                    let mapped = if let Some(&id) = cache.get(&sid) {
+                        id
+                    } else if let Some(&(scode, sbody)) = shapes.get(&sid)
+                        && base_shapes.get(&sid).is_none_or(|o| o.1 != sbody)
+                    {
+                        let id = alloc()?;
+                        push_tag(&mut added, scode, &[&id.to_le_bytes()[..], &sbody[2..]].concat())?;
+                        cache.insert(sid, id);
+                        id
+                    } else {
+                        sid
+                    };
+                    let mut pb = pbody.to_vec();
+                    if code == PLACE_OBJECT_2 {
+                        pb[0] &= !PLACE_MOVES;
+                    }
+                    pb[off..off + 2].copy_from_slice(&mapped.to_le_bytes());
+                    push_tag(&mut sp, code, &pb)?;
+                }
+                push_tag(&mut sp, SHOW_FRAME, &[])?;
+            }
+            push_tag(&mut sp, END, &[])?;
+            push_tag(&mut added, DEFINE_SPRITE, &sp)?;
+            exported.push((number, new_id, [live_prefix, number.to_string().as_bytes()].concat()));
+        }
+        let mut table = (!exported.is_empty())
+            .then(|| u16::try_from(exported.len()).ok())??
+            .to_le_bytes()
+            .to_vec();
+        for (_, id, name) in &exported {
+            table.extend(id.to_le_bytes());
+            table.extend(name);
+            table.push(0);
+        }
+        let names: Vec<&[u8]> = exported.iter().map(|e| e.2.as_slice()).collect();
+        let abc = build_abc(&names)?;
+        for (c, b) in [(EXPORT_ASSETS, &table[..]), (DO_ABC, &abc[..]), (SYMBOL_CLASS, &table[..])] {
+            push_tag(&mut added, c, b)?;
+        }
+        let at = self.tags.iter().find(|t| t.code <= SHOW_FRAME)?.start;
+        let mut out = [&self.bytes[..at], &added, &self.bytes[at..]].concat();
+        let len = u32::try_from(out.len()).ok()?.to_le_bytes();
+        out[4..8].copy_from_slice(&len);
+        let mask = exported.iter().fold(0u64, |m, e| m | (1u64 << e.0));
+        Some((out, mask, exported.len(), skipped))
+    }
+}
+
+fn shape_map<'a>(m: &Movie<'a>) -> HashMap<u16, (u16, &'a [u8])> {
+    m.tags
+        .iter()
+        .filter(|t| SHAPE_TAGS.contains(&t.code))
+        .filter_map(|t| {
+            let b = m.bytes.get(t.body.clone())?;
+            Some((u16_at(b, 0)?, (t.code, b)))
+        })
+        .collect()
+}
+
+/// First-frame placements `(code, depth, char_id_offset, body)` of a still sprite.
+fn first_frame_places(body: &[u8]) -> Option<Vec<(u16, u16, usize, &[u8])>> {
+    let (mut places, mut frames) = (Vec::new(), 0u32);
+    for t in tags(body, 4..body.len())? {
+        let b = body.get(t.body)?;
+        let (depth, off) = match t.code {
+            PLACE_OBJECT if b.len() >= 4 => (u16_at(b, 2)?, 0),
+            PLACE_OBJECT_2 if b.len() >= 5 && b[0] & PLACE_NAMES_CHARACTER != 0 => {
+                (u16_at(b, 1)?, 3)
+            }
+            SHOW_FRAME => {
+                frames += 1;
+                continue;
+            }
+            PLACE_OBJECT_3 | DEFINE_BUTTON | DEFINE_BUTTON_2 => return None,
+            _ => continue,
+        };
+        if frames > 0 {
+            return None;
+        }
+        places.push((t.code, depth, off, b));
+    }
+    (!places.is_empty()).then_some(places)
+}
+
+fn push_tag(out: &mut Vec<u8>, code: u16, body: &[u8]) -> Option<()> {
+    let long = body.len() >= usize::from(LONG_TAG);
+    let short = if long { LONG_TAG } else { u16::try_from(body.len()).ok()? };
+    out.extend(((code << 6) | short).to_le_bytes());
+    if long {
+        out.extend(u32::try_from(body.len()).ok()?.to_le_bytes());
+    }
+    out.extend(body);
+    Some(())
 }
 
 /// A sprite of a movie, to copy into another one under a class name
@@ -511,6 +703,22 @@ pub struct SpriteCopy<'m, 'a> {
     pub sprite: u16,
     /// The full class name, package and all, without a NUL.
     pub class: Vec<u8>,
+}
+
+/// A table of a count, then a character id and a NUL-ended name each, as
+/// `SymbolClass`, `ExportAssets` and (after their URL) the imports hold
+/// them; the names without their NUL. `None` when the table is cut short.
+fn name_table(body: &[u8]) -> Option<Vec<(u16, &[u8])>> {
+    let mut found = Vec::new();
+    let mut rest = body.get(2..)?;
+    for _ in 0..u16_at(body, 0)? {
+        let id = u16_at(rest, 0)?;
+        let named = rest.get(2..)?;
+        let end = named.iter().position(|&byte| byte == 0)?;
+        found.push((id, named.get(..end)?));
+        rest = named.get(end + 1..)?;
+    }
+    Some(found)
 }
 
 /// A whole tag: its header, long when the body needs it, then `body`.
@@ -714,9 +922,9 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        Change, Contour, DEFINE_SHAPE_3, DEFINE_SPRITE, Depth, END, Edge, Movie, PLACE_OBJECT_2,
-        PLACE_OBJECT_3, Placement, Point, REMOVE_OBJECT_2, SHOW_FRAME, SYMBOL_CLASS, ShapeBody,
-        Sprite, Tag, names_movie, shape, tags,
+        Change, Contour, DEFINE_SHAPE_3, DEFINE_SPRITE, Depth, END, Edge, Movie, PLACE_OBJECT,
+        PLACE_OBJECT_2, PLACE_OBJECT_3, Placement, Point, REMOVE_OBJECT_2, SHOW_FRAME,
+        SYMBOL_CLASS, ShapeBody, Sprite, SpriteCopy, Tag, names_movie, shape, tags,
     };
 
     fn tag(code: u16, body: &[u8]) -> Vec<u8> {
@@ -940,8 +1148,8 @@ mod tests {
     #[test]
     fn a_shape_tag_too_short_for_an_id_names_no_shape() {
         // The empty shape's id would otherwise be read from the next tag's
-        // header, which reads as 7.
-        let movie = movie(&[tag(DEFINE_SHAPE_3, &[]), tag(END, &[0; 7])]);
+        // header, which reads as 0.
+        let movie = movie(&[tag(DEFINE_SHAPE_3, &[]), tag(END, &[])]);
 
         let parsed = Movie::parse(&movie).unwrap();
 
@@ -1007,6 +1215,32 @@ mod tests {
 
         assert_eq!(parsed.sprites(), None);
         assert_eq!(parsed.timeline(), None);
+    }
+
+    #[test]
+    fn a_short_placement_does_not_take_a_shape_from_the_tag_after_it() {
+        // Each placement's body ends before its character. The next tag's
+        // header (DefineShape3, length 8) reads as shape 2056, which the movie
+        // defines, so reading past the placement would copy that shape and
+        // write the new id over the next tag's header.
+        let next = tag(DEFINE_SHAPE_3, &[0x08, 0x08, 0, 0, 0, 0, 0, 0]);
+        for placement in [tag(PLACE_OBJECT, &[]), tag(PLACE_OBJECT_2, &[0b10, 1, 0])] {
+            let own = [placement, next.clone(), tag(END, &[])].concat();
+            let sprite = [&[5, 0, 1, 0][..], &own].concat();
+            let bytes = movie(&[
+                tag(DEFINE_SHAPE_3, &[0x08, 0x08, 0, 0, 0, 0, 0, 0]),
+                tag(DEFINE_SPRITE, &sprite),
+                tag(END, &[]),
+            ]);
+            let parsed = Movie::parse(&bytes).unwrap();
+            let copy = SpriteCopy {
+                from: &parsed,
+                sprite: 5,
+                class: b"a.B".to_vec(),
+            };
+
+            assert_eq!(parsed.with_sprite_copies(&[copy], &[]), None);
+        }
     }
 
     #[test]
@@ -1088,6 +1322,69 @@ mod tests {
         // Bounds of 6-bit fields take 4 bytes, of 7-bit fields 5.
         assert_eq!(record_flags(&triangle, 4), [0b00011]);
         assert_eq!(record_flags(&ring, 5), [0b00011, 0b00001]);
+    }
+
+    #[test]
+    fn sprite_copies_take_ids_no_character_of_the_movie_has() {
+        // A shape (1) placed by a sprite (2), to copy.
+        let icons = movie(&[
+            tag(DEFINE_SHAPE_3, &[1, 0, 0]),
+            long_tag(
+                DEFINE_SPRITE,
+                &[
+                    [2, 0, 1, 0].as_slice(),
+                    &tag(PLACE_OBJECT_2, &[0b10, 1, 0, 1, 0]),
+                    &tag(END, &[]),
+                ]
+                .concat(),
+            ),
+            tag(END, &[]),
+        ]);
+        let icons = Movie::parse(&icons).unwrap();
+        // Characters of kinds other than shapes, sprites and buttons, and
+        // one only imported, with ids above every shape and sprite.
+        let others: [(u16, Vec<u8>); 3] = [
+            (37, vec![3, 0, 0]), // DefineEditText
+            (36, vec![4, 0, 5]), // DefineBitsLossless2
+            (
+                71,
+                [&b"fonts.gfx\0"[..], &[1, 0, 1, 0, 5, 0], b"$Font\0"].concat(),
+            ), // ImportAssets2
+        ];
+        let base = movie(
+            &[
+                vec![tag(DEFINE_SHAPE_3, &[1, 0, 0])],
+                others.iter().map(|(code, body)| tag(*code, body)).collect(),
+                vec![tag(SHOW_FRAME, &[]), tag(END, &[])],
+            ]
+            .concat(),
+        );
+        let copy = SpriteCopy {
+            from: &icons,
+            sprite: 2,
+            class: b"a.B".to_vec(),
+        };
+
+        let combined = Movie::parse(&base)
+            .unwrap()
+            .with_sprite_copies(&[copy], &[])
+            .unwrap();
+
+        let combined = Movie::parse(&combined).unwrap();
+        let new: Vec<u16> = [DEFINE_SHAPE_3, DEFINE_SPRITE]
+            .into_iter()
+            .flat_map(|code| {
+                combined
+                    .bodies(code)
+                    .map(|body| u16::from_le_bytes([body[0], body[1]]))
+            })
+            .skip(1)
+            .collect();
+        assert_eq!(new.len(), 2);
+        assert!(
+            new.iter().all(|&id| id > 5),
+            "new ids {new:?} reuse 3, 4 or 5"
+        );
     }
 
     #[test]

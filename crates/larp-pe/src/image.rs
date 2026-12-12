@@ -166,7 +166,7 @@ impl ImageInfo {
             None => Vec::new(),
         };
         let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
-        let exports = parse_exports(&file)?;
+        let exports = parse_exports(&file, opt.size_of_image())?;
         let tls = parse_tls(&file, data, opt.image_base())?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
@@ -325,12 +325,23 @@ fn entries<'data>(
     Ok(entries)
 }
 
-fn parse_exports(file: &PeFile64<'_>) -> Result<Vec<ExportInfo>, PeError> {
+fn parse_exports(file: &PeFile64<'_>, size_of_image: u32) -> Result<Vec<ExportInfo>, PeError> {
     let Some(table) = file.export_table()? else {
         return Ok(Vec::new());
     };
-    Ok(table
-        .exports()?
+    let exports = table.exports()?;
+    // Reject export RVAs at or past SizeOfImage (larp #5173).
+    for export in &exports {
+        if let ExportTarget::Address(rva) = export.target
+            && rva >= size_of_image
+        {
+            return Err(PeError::Malformed(format!(
+                "export #{} address {rva:#x} is outside the image (size {size_of_image:#x})",
+                export.ordinal.0
+            )));
+        }
+    }
+    Ok(exports
         .into_iter()
         // An address of 0 marks an unused slot in the address table (a gap
         // in the ordinals), not an export at the image base.

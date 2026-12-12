@@ -580,7 +580,10 @@ pub extern "system" fn ReadFile(
 /// partial last item are copied too, as the CRT leaves them.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
     let read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
-    let total = size.saturating_mul(count);
+    // Delegate overflowing requests to the CRT as-is (larp #4945).
+    let Some(total) = size.checked_mul(count) else {
+        return read(buffer, size, count, stream);
+    };
     if buffer.is_null() || total == 0 {
         // The CRT's own checks and answer (EINVAL, or nothing to read).
         return read(buffer, size, count, stream);

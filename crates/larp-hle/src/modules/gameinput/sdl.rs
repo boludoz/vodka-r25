@@ -156,6 +156,15 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
+    get_real_gamepad_type: c"SDL_GetRealGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
+    get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
+    get_gamepad_product: c"SDL_GetGamepadProduct" => unsafe extern "C" fn(Gamepad) -> u16,
+    get_gamepad_button_label: c"SDL_GetGamepadButtonLabel" => unsafe extern "C" fn(Gamepad, c_int) -> c_int,
+    get_num_gamepad_touchpads: c"SDL_GetNumGamepadTouchpads" => unsafe extern "C" fn(Gamepad) -> c_int,
+    get_gamepad_mapping: c"SDL_GetGamepadMapping" => unsafe extern "C" fn(Gamepad) -> *mut c_char,
+    get_gamepad_joystick: c"SDL_GetGamepadJoystick" => unsafe extern "C" fn(Gamepad) -> *mut c_void,
+    get_joystick_name: c"SDL_GetJoystickName" => unsafe extern "C" fn(*mut c_void) -> *const c_char,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
@@ -226,16 +235,6 @@ unsafe fn text(s: *const c_char) -> String {
         // SAFETY: the caller's.
         unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned()
     }
-}
-
-fn is_playstation_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.contains("dualsense")
-        || lower.contains("dualshock")
-        || lower.contains("playstation")
-        || lower.contains("ps5")
-        || lower.contains("ps4")
-        || lower.contains("sony")
 }
 
 /// A slot's pad as the poll reads it.
@@ -364,9 +363,58 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    is_playstation: bool,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
+}
+
+const SONY_VID: u16 = 0x054C;
+const GENERIC_PS_VID_PIDS: &[(u16, u16)] = &[
+    (0x7545, 0x1122), (0x7545, 0x0104), (0x7545, 0x0114), (0x7545, 0x0904), (0x7545, 0x0905),
+    (0x2563, 0x0523), (0x2563, 0x0575), (0x2563, 0x058D), (0x11C0, 0x4001),
+    (0x0C12, 0x0E10), (0x0C12, 0x0E15), (0x0C12, 0x0E16), (0x0C12, 0x0E20), (0x0C12, 0x0EF6),
+    (0x0C12, 0x0EF7), (0x0C12, 0x1E10), (0x0C12, 0x1E16), (0x0C12, 0x1E20),
+    (0x0079, 0x0006), (0x0079, 0x0011), (0x0079, 0x181C), (0x0079, 0x1844), (0x0079, 0x18D4),
+];
+
+/// 8-layer PlayStation vs Xbox classification from SDL3 gamepad metadata
+/// (`4..=6` = PS3/PS4/PS5, `2..=3` = Xbox, `0..=1` = unknown/standard; south label `5` = Cross).
+#[allow(clippy::too_many_arguments)]
+fn classify_is_playstation(
+    mapped: c_int, real: c_int, south_label: c_int, touchpads: c_int,
+    vendor: u16, product: u16, name: &str, joy_name: &str, mapping: &str,
+) -> bool {
+    if matches!(mapped, 4..=6) || south_label == 5 { return true; }
+    if !matches!(mapped, 0 | 1) || matches!(real, 2 | 3) { return false; }
+    if matches!(real, 4..=6) || touchpads > 0 || vendor == SONY_VID || GENERIC_PS_VID_PIDS.contains(&(vendor, product)) {
+        return true;
+    }
+    let (ln, lj) = (name.to_ascii_lowercase(), joy_name.to_ascii_lowercase());
+    let has_any = |ks: &[&str]| ks.iter().any(|k| ln.contains(k) || lj.contains(k));
+    if has_any(&["xbox", "xinput", "360", "switch", "nintendo", "joy-con", "gamecube"]) {
+        return false;
+    }
+    let has = |tok: &str| mapping.split(',').any(|p| p == tok);
+    let ps_map = (has("x:b0") && has("a:b1") && has("b:b2") && has("y:b3"))
+        || (has("y:b0") && has("b:b1") && has("a:b2") && has("x:b3"));
+    ps_map || has_any(&["playstation", "dualshock", "dualsense", "sixaxis", "ps3", "ps4", "ps5", "wireless controller", "szmy-power"])
+}
+
+fn classify_sdl_pad(api: &Api, gamepad: Gamepad, name: &str) -> bool {
+    // SAFETY: `gamepad` is an open SDL3 gamepad handle on the SDL thread.
+    let (mapped, real, south_label, touchpads, vendor, product, joy_name, mapping) = unsafe {
+        let joy = (api.get_gamepad_joystick)(gamepad);
+        let joy_name = if joy.is_null() { String::new() } else { text((api.get_joystick_name)(joy)) };
+        let mp = (api.get_gamepad_mapping)(gamepad);
+        let mapping = if mp.is_null() { String::new() } else { let s = text(mp); (api.free)(mp.cast()); s };
+        (
+            (api.get_gamepad_type)(gamepad), (api.get_real_gamepad_type)(gamepad),
+            (api.get_gamepad_button_label)(gamepad, 0), (api.get_num_gamepad_touchpads)(gamepad),
+            (api.get_gamepad_vendor)(gamepad), (api.get_gamepad_product)(gamepad), joy_name, mapping,
+        )
+    };
+    classify_is_playstation(mapped, real, south_label, touchpads, vendor, product, name, &joy_name, &mapping)
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -521,13 +569,14 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            let is_playstation = is_playstation_name(&name);
+            let is_playstation = classify_sdl_pad(&self.api, gamepad, &name);
             tracing::info!(slot, is_playstation, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
+                is_playstation,
                 raw,
                 rumble: None,
             });
@@ -556,7 +605,7 @@ impl Thread<'_> {
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
-                    is_playstation: is_playstation_name(&pad.name),
+                    is_playstation: pad.is_playstation,
                 });
             }
         }
@@ -661,5 +710,29 @@ mod tests {
         // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
         assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
         assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+    }
+
+    #[test]
+    fn classify_playstation_and_xbox_clones() {
+        let cases = [
+            (5, 5, 0, 0, 0, 0, "Generic", "", "", true),
+            (1, 5, 0, 0, 0, 0, "Generic", "", "", true),
+            (1, 1, 5, 0, 0, 0, "Generic", "", "", true),
+            (1, 1, 0, 1, 0, 0, "Generic", "", "", true),
+            (1, 1, 0, 0, 0x054C, 0, "Generic", "", "", true),
+            (1, 1, 0, 0, 0x7545, 0x1122, "USB Gamepad", "", "", true),
+            (1, 1, 0, 0, 0, 0, "", "DualSense", "", true),
+            (1, 1, 0, 0, 0, 0, "USB Gamepad", "", "x:b0,a:b1,b:b2,y:b3", true),
+            (3, 3, 0, 0, 0x054C, 0, "DualSense", "", "x:b0,a:b1,b:b2,y:b3", false),
+            (1, 1, 0, 0, 0, 0, "Xbox 360 Controller", "", "x:b0,a:b1,b:b2,y:b3", false),
+            (1, 1, 0, 0, 0, 0, "Nintendo Switch Pro", "", "", false),
+        ];
+        for (m, r, sl, tp, v, p, n, j, mp, expected) in cases {
+            assert_eq!(
+                classify_is_playstation(m, r, sl, tp, v, p, n, j, mp),
+                expected,
+                "case ({m},{r},{sl},{tp},{v:#x},{p:#x},{n:?},{j:?},{mp:?})"
+            );
+        }
     }
 }

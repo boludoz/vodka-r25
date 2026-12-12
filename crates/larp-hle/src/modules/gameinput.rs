@@ -222,6 +222,12 @@ pub fn shutdown() {
 
 pub(crate) fn note_input(input: LastInput) {
     LAST_INPUT.store(input.code(), Ordering::Relaxed);
+    let style = match input {
+        LastInput::KeyboardMouse => larp_game::prompts::Style::KeyCaps,
+        LastInput::PlayStationPad => larp_game::prompts::Style::PlayStation,
+        LastInput::Pad => larp_game::prompts::Style::Xbox,
+    };
+    larp_game::prompts::set_active_style(style);
 }
 
 /// The kind of device the player used last; `None` until any input is seen.
