@@ -277,10 +277,7 @@ pub fn run(
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
-    // Must run BEFORE `crate::weather::install` (checks `Weather_UpdatePerFrame`
-    // entry bytes before sov87 detours it; #5574/#5618).
-    crate::hooks::weather_rain(&hash, image.base());
-    crate::weather::install(&hash, image.base());
+    crate::patches::weather::install(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());

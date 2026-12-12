@@ -11,12 +11,12 @@ mod hooks;
 mod inspect;
 mod mips;
 mod mods;
+mod patches;
 mod pieces;
 mod run;
 mod shader;
 mod subrender;
 mod translate;
-mod weather;
 
 use std::path::PathBuf;
 
