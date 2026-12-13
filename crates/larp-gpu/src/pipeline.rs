@@ -796,6 +796,17 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
+/// Identify the title's two guide producers before deferred translation.
+/// The caller retains the pipeline. Never force creation of a host PSO here.
+pub(crate) fn rr_producer(this: This) -> Option<usize> {
+    if this.is_null() { return None; }
+    match pipeline(this).shaders.first()?.hash.as_str() {
+        "63381c3250b287fa" => Some(0),
+        "71883e40620a567a" => Some(1),
+        _ => None,
+    }
+}
+
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {

@@ -61,7 +61,7 @@ pub(crate) fn probe_t388() -> bool {
     NRD.load(Relaxed) && (crate::queue::presented() + 1).is_multiple_of(300)
 }
 
-pub(crate) fn trace_binding(shader: &str, word: u32, address: usize) {
+pub(crate) fn trace_binding(list_id: u64, shader: &str, slot: u8, word: u32, address: usize) {
     use std::hash::BuildHasher;
     static KEY: OnceLock<std::collections::hash_map::RandomState> = OnceLock::new();
     let Some(held) = crate::resource::held_texture(address) else { return };
@@ -69,8 +69,14 @@ pub(crate) fn trace_binding(shader: &str, word: u32, address: usize) {
     let token = KEY.get_or_init(Default::default).hash_one(std::sync::Arc::as_ptr(&tex));
     // SAFETY: tex retains the host allocation; no readback or resource transition.
     let desc = unsafe { tex.texture.GetDesc() };
-    tracing::info!(frame = crate::queue::presented()+1, shader, word, token,
+    let single = desc.MipLevels == 1 && desc.DepthOrArraySize == 1 && matches!(desc.Format.0,10|26|34|41|54);
+    tracing::info!(frame = crate::queue::presented()+1, list_id, shader, slot, word, token,
+        sub = if single { 0i64 } else { -1 },
         w=desc.Width, h=desc.Height, format=desc.Format.0, "R25.36 t388 binding");
+}
+
+pub(crate) fn sync_guides() -> bool {
+    NRD.load(Relaxed) && ready()
 }
 
 pub fn nrd_ask(on: bool) {
@@ -102,6 +108,13 @@ pub fn nrd_status() -> String {
 pub(crate) fn nrd_evaluated(applied: bool) {
     if NRD.load(Relaxed) {
         NRD_TOTAL.fetch_add(1, Relaxed);
+    }
+    if NRD.load(Relaxed) {
+        let n = NRD_TOTAL.load(Relaxed);
+        if n != 0 && n.is_multiple_of(300) {
+            tracing::info!(evaluations=n, used=NRD_COUNT.load(Relaxed)+u64::from(applied),
+                mismatches=NRD_MISMATCH.load(Relaxed), "R25.37 NRD coverage");
+        }
     }
     if applied && NRD.load(Relaxed) {
         NRD_LAST.store(crate::queue::presented() + 1, Relaxed);
@@ -502,6 +515,7 @@ pub(crate) fn creation_failed() {
 // The dispatch reset arrives after this frame's bindings. Keep them on
 // a camera cut, but discard every address before a target rebuild.
 pub(crate) fn reset_guides(keep_frame: Option<u64>) {
+    reflection::reset_history();
     gbuffer::reset(keep_frame);
     let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
@@ -623,7 +637,7 @@ pub(crate) fn gather(
                 let misses = NRD_MISMATCH.fetch_add(1, Relaxed) + 1;
                 if misses.is_power_of_two() {
                     tracing::info!(misses, now, camera = sampled, hit = frame, gbuffer = bound.frame,
-                        used = NRD_COUNT.load(Relaxed), "R25.36 NRD guide mismatch");
+                        used = NRD_COUNT.load(Relaxed), "R25.37 NRD guide mismatch");
                 }
             }
             reason = if sampled != frame { 5 } else if frame != bound.frame { 6 } else { 7 };

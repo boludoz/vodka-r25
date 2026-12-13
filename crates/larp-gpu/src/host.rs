@@ -11402,6 +11402,17 @@ impl Host {
                 self.behind_copies(queue);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
+            if crate::rr::probe_t388() {
+                static SEQ: AtomicU64 = AtomicU64::new(0);
+                let seq = SEQ.fetch_add(1,Ordering::Relaxed);
+                // Preserve per-recording identity before aggregating. The tail
+                // fence covers the batch; it is not a per-dispatch fence.
+                for (pos,run) in runs.iter().enumerate() {
+                    tracing::info!(frame=crate::queue::presented()+1, seq, pos, queue,
+                        list_id=run.id(), tail=submitted[queue], after=?after,
+                        "R25.37 RR submission");
+                }
+            }
             cut_executed.fire();
             self.card_sent(queue);
             lists.clear();

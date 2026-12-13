@@ -6,14 +6,17 @@ use crate::{barriers, host::HostList, resource::HostTexture};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-static ON: AtomicBool = AtomicBool::new(false);
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static TEMPORAL: AtomicU64 = AtomicU64::new(0);
 static RECORDED: AtomicU64 = AtomicU64::new(0);
 static PRODUCERS: AtomicU64 = AtomicU64::new(0);
 static PAIRS: AtomicU64 = AtomicU64::new(0);
 
-pub fn ask(on: bool) {
-    if ON.swap(on, Relaxed) != on {
+pub fn ask(mode: u8) {
+    if MODE.swap(mode, Relaxed) != mode {
+        reset_history();
+        TEMPORAL.store(0, Relaxed);
         for counter in [&RECORDED, &PRODUCERS, &PAIRS] {
             counter.store(0, Relaxed);
         }
@@ -24,6 +27,14 @@ pub fn status() -> String {
     if !enabled() {
         return "Off".into();
     }
+    if MODE.load(Relaxed) == 2 {
+        return format!(
+            "Temporal - {} pairs, {} recorded, {} history attempts",
+            PAIRS.load(Relaxed),
+            RECORDED.load(Relaxed),
+            TEMPORAL.load(Relaxed)
+        );
+    }
     format!(
         "On - {} spatial, {} pairs, {} recorded (GPU conditional)",
         PRODUCERS.load(Relaxed),
@@ -33,10 +44,11 @@ pub fn status() -> String {
 }
 
 pub(crate) fn enabled() -> bool {
-    ON.load(Relaxed)
+    MODE.load(Relaxed) != 0
 }
 
 const COLOR: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+const PACKED: DXGI_FORMAT = DXGI_FORMAT_R11G11B10_FLOAT;
 const HIT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
 
 fn eligible(d: &D3D12_RESOURCE_DESC, size: [u32; 2], format: DXGI_FORMAT) -> bool {
@@ -322,6 +334,7 @@ impl Pair {
         };
         let mut read = [false; 2];
         let mut edge = None;
+        let mut color_input = false;
         for (slot, word, tex) in inputs {
             let index = if Arc::ptr_eq(&tex, &a) {
                 0
@@ -331,6 +344,7 @@ impl Pair {
                 continue;
             };
             read[index] = true;
+            color_input |= (slot, word, index) == (1, 104, 0);
             if (slot, word) == (1, 16) && edge.replace(index).is_some() {
                 return false;
             }
@@ -348,7 +362,8 @@ impl Pair {
         // SAFETY: the two strong references pin both textures.
         let (hd, cd) = unsafe { (hit.texture.GetDesc(), color.texture.GetDesc()) };
         let grid = [hd.Width as u32, hd.Height];
-        if !matches!(convert::hit_shift(self.size, grid), Some(0 | 1))
+        if (cd.Format == PACKED && !color_input)
+            || !matches!(convert::hit_shift(self.size, grid), Some(0 | 1))
             || ![
                 HIT,
                 DXGI_FORMAT_R32_FLOAT,
@@ -358,7 +373,7 @@ impl Pair {
             ]
             .iter()
             .any(|&fmt| eligible(&hd, grid, fmt))
-            || !eligible(&cd, self.size, COLOR)
+            || !(eligible(&cd, self.size, COLOR) || eligible(&cd, self.size, PACKED))
             || color.rest().is_some()
             || hit.rest().is_some()
         {
@@ -376,25 +391,37 @@ impl Pair {
         }) {
             return false;
         }
+        let frame = crate::queue::presented() + 1;
+        let temporal = (MODE.load(Relaxed) == 2
+            && color_input
+            && super::ready()
+            && grid == self.size
+            && hd.Format == COLOR
+            && cd.Format == PACKED)
+            .then(|| super::view_at(&(frame..=frame)))
+            .flatten()
+            .map(|(view, _)| (frame, view));
         match record(
             list,
             &color.texture,
             &hit.texture,
             self.size,
+            cd.Format,
             layout,
             self.gate.as_ref(),
+            temporal,
         ) {
             Ok(()) => {
                 RECORDED.fetch_add(1, Relaxed);
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(
-                    || tracing::info!(size = ?self.size, "R25.36 reflection filter recorded"),
+                    || tracing::info!(size = ?self.size, "R25.37 reflection filter recorded"),
                 );
                 true
             }
             Err(why) => {
                 static WARN: std::sync::Once = std::sync::Once::new();
-                WARN.call_once(|| tracing::warn!(%why, "R25.36 reflection filter skipped"));
+                WARN.call_once(|| tracing::warn!(%why, "R25.37 reflection filter skipped"));
                 false
             }
         }
@@ -435,24 +462,110 @@ fn build(device: &ID3D12Device, source: &str) -> Result<Pass, String> {
 
 // One scratch texture per in-flight list. Never alias across queues.
 // A size change releases idle old textures and lists retain busy ones.
-fn scratch(device: &ID3D12Device, size: [u32; 2]) -> Result<Arc<ID3D12Resource>, String> {
-    type Pool = ([u32; 2], Vec<Arc<ID3D12Resource>>);
-    static POOL: Mutex<Pool> = Mutex::new(([0, 0], Vec::new()));
+fn scratch(
+    device: &ID3D12Device,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+) -> Result<Arc<ID3D12Resource>, String> {
+    type Pool = (([u32; 2], DXGI_FORMAT), Vec<Arc<ID3D12Resource>>);
+    static POOL: Mutex<Pool> = Mutex::new((([0, 0], COLOR), Vec::new()));
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    if pool.0 != size {
-        *pool = (size, Vec::new());
+    if pool.0 != (size, format) {
+        *pool = ((size, format), Vec::new());
     }
     if let Some(t) = pool.1.iter().find(|t| Arc::strong_count(t) == 1) {
         return Ok(t.clone());
     }
     // Bound the retained scratch allocation to 96 MiB across slots.
-    let bytes = u64::from(size[0]) * u64::from(size[1]) * 8;
+    let bytes = u64::from(size[0]) * u64::from(size[1]) * if format == PACKED { 4 } else { 8 };
     if pool.1.len() >= 3 || bytes * (pool.1.len() as u64 + 1) > 96 << 20 {
         return Err("all scratch textures busy".into());
     }
-    let tex = Arc::new(convert::create_texture(device, size, COLOR).map_err(|e| e.to_string())?);
+    let tex = Arc::new(convert::create_texture(device, size, format).map_err(|e| e.to_string())?);
     pool.1.push(tex.clone());
     Ok(tex)
+}
+
+// Direct graphics queue only. Both private textures return to SRV state.
+// Each pixel carries a dispatch stamp so a zero-work indirect dispatch
+// cannot resurrect older history. Retain both resources on the GPU list.
+struct History {
+    size: [u32; 2],
+    textures: [ID3D12Resource; 2],
+    index: usize,
+    last: Option<(u64, super::View, u32, usize, usize)>,
+}
+static HISTORY: Mutex<Option<History>> = Mutex::new(None);
+
+pub(super) fn reset_history() {
+    *HISTORY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn stable(old: &super::View, new: &super::View) -> bool {
+    old.position
+        .iter()
+        .zip(new.position)
+        .all(|(a, b)| (a - b).abs() < 0.002)
+        && old
+            .scale
+            .iter()
+            .zip(new.scale)
+            .all(|(a, b)| (a - b).abs() < 0.0001)
+        && old.world_to_view[..3]
+            .iter()
+            .flatten()
+            .zip(new.world_to_view[..3].iter().flatten())
+            .all(|(a, b)| (a - b).abs() < 0.0001)
+}
+
+struct Step {
+    previous: ID3D12Resource,
+    output: ID3D12Resource,
+    constants: [u32; 2],
+}
+
+fn history(
+    device: &ID3D12Device,
+    size: [u32; 2],
+    frame: u64,
+    view: super::View,
+    color: &ID3D12Resource,
+    edge: &ID3D12Resource,
+) -> Option<Step> {
+    use windows::core::Interface;
+    static STAMP: AtomicU64 = AtomicU64::new(1);
+    if u64::from(size[0]) * u64::from(size[1]) > (96 << 20) / 32 {
+        return None;
+    }
+    let mut guard = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_none_or(|h| h.size != size) {
+        let make = || convert::create_texture(device, size, DXGI_FORMAT_R32G32B32A32_UINT).ok();
+        *guard = Some(History {
+            size,
+            textures: [make()?, make()?],
+            index: 0,
+            last: None,
+        });
+    }
+    let state = guard.as_mut()?;
+    let stamp = STAMP.fetch_add(1, Relaxed) as u32;
+    let ids = (color.as_raw() as usize, edge.as_raw() as usize);
+    let prior = match state.last {
+        Some((f, prev, tag, c, e))
+            if f.checked_add(1) == Some(frame) && (c, e) == ids && stable(&prev, &view) =>
+        {
+            tag
+        }
+        _ => 0,
+    };
+    state.last = Some((frame, view, stamp, ids.0, ids.1));
+    let i = state.index;
+    state.index ^= 1;
+    Some(Step {
+        previous: state.textures[i].clone(),
+        output: state.textures[i ^ 1].clone(),
+        constants: [prior, stamp],
+    })
 }
 
 fn record(
@@ -460,8 +573,10 @@ fn record(
     color: &ID3D12Resource,
     hit: &ID3D12Resource,
     size: [u32; 2],
+    format: DXGI_FORMAT,
     layout: u32,
     gate: Option<&Gate>,
+    temporal: Option<(u64, super::View)>,
 ) -> Result<(), String> {
     static PASS: OnceLock<Result<Pass, String>> = OnceLock::new();
     let device = &crate::host::host().ok_or("no device")?.device;
@@ -479,8 +594,39 @@ fn record(
                 .map_err(Clone::clone)
         })
         .transpose()?;
-    let temp = scratch(device, size)?;
+    let temp = scratch(device, size, format)?;
     let (heap, slot) = convert::views_slot(list, device).map_err(|e| e.to_string())?;
+    static ACCUMULATE: OnceLock<Result<Pass, String>> = OnceLock::new();
+    let blend = temporal.and_then(|(frame, view)| {
+        let p = ACCUMULATE.get_or_init(|| {
+            build(
+                device,
+                concat!("#define TEMPORAL 1\n", include_str!("reflection.hlsl")),
+            )
+        });
+        let Ok(p) = p else {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(
+                || tracing::warn!(why=?p.as_ref().err(), "R25.37 temporal shader unavailable"),
+            );
+            return None;
+        };
+        let step = history(device, size, frame, view, color, hit)?;
+        list.keep(&step.previous);
+        list.keep(&step.output);
+        if step.constants[0] != 0 {
+            let n = TEMPORAL.fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    frame,
+                    n,
+                    "R25.37 u32 temporal history recorded (conditional)"
+                );
+            }
+        }
+        Some((p, step))
+    });
+    let pass = blend.as_ref().map_or(pass, |(p, _)| *p);
     list.keep(&heap);
     list.keep(color);
     list.keep(hit);
@@ -503,21 +649,41 @@ fn record(
         };
         device.CreateShaderResourceView(color, None, at(0));
         device.CreateShaderResourceView(hit, None, at(1));
-        device.CreateUnorderedAccessView(temp.as_ref(), None, None, at(2));
+        let target = if let Some((_, step)) = &blend {
+            device.CreateShaderResourceView(&step.previous, None, at(2));
+            device.CreateUnorderedAccessView(&step.output, None, None, at(4));
+            3
+        } else {
+            2
+        };
+        device.CreateUnorderedAccessView(temp.as_ref(), None, None, at(target));
         let table = D3D12_GPU_DESCRIPTOR_HANDLE {
             ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + offset as u64,
         };
         if let Some((g, p)) = check {
             g.begin(list, p);
         }
+        let extra = blend
+            .as_ref()
+            .map(|(_, step)| barriers::srv_to_uav_around(&step.output));
+        if let Some([begin, _]) = &extra {
+            barriers::record_textures(&list.list, std::slice::from_ref(begin));
+        }
         barriers::record_textures(&list.list, &[write]);
         list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
         list.list.SetComputeRootSignature(&pass.root);
         list.list.SetPipelineState(&pass.pso);
         list.list.SetComputeRootDescriptorTable(0, table);
+        if let Some((_, step)) = &blend {
+            list.list
+                .SetComputeRoot32BitConstants(1, 2, step.constants.as_ptr().cast(), 0);
+        }
         list.list
             .Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         barriers::record_textures(&list.list, &[read]);
+        if let Some([_, end]) = &extra {
+            barriers::record_textures(&list.list, std::slice::from_ref(end));
+        }
         barriers::record_textures(&list.list, &[to_src, to_dst]);
         list.list.CopyResource(color, temp.as_ref());
         barriers::record_textures(&list.list, &[from_src, from_dst]);
@@ -601,6 +767,7 @@ mod tests {
     fn half_resolution_hit_outliers_and_edges() {
         check_pixels(None, None, true, true, DXGI_FORMAT_R32_FLOAT);
         check_pixels(None, None, true, true, COLOR);
+        check_pixels(None, None, true, false, COLOR);
         check_pixels(Some([1, 0, 1]), None, false, true, COLOR);
     }
 
@@ -617,11 +784,13 @@ mod tests {
         let device = &host.device;
         let size = if half { [18, 10] } else { [17, 9] };
         let grid = if half { [9, 5] } else { size };
+        let packed = !half && edge_format == COLOR;
+        let format = if packed { PACKED } else { COLOR };
         let list = host.new_list().unwrap();
         let layout = barriers::state_layout(D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE.0 as u32);
         // SAFETY: all resources remain live through the direct queue fence.
         unsafe {
-            let color_owner = crate::resource::reflection_fixture(COLOR.0 as u32, layout, size);
+            let color_owner = crate::resource::reflection_fixture(format.0 as u32, layout, size);
             let hit_owner = crate::resource::reflection_fixture(edge_format.0 as u32, layout, grid);
             let mut table = [0u64; 56];
             let base = table.as_mut_ptr() as u64;
@@ -676,7 +845,8 @@ mod tests {
                     rect(x)
                 }
             };
-            list.list.ClearRenderTargetView(h, &[2.0; 4], None);
+            list.list
+                .ClearRenderTargetView(h, &[2.0, 0.25, 0.5, -0.5], None);
             list.list.ClearRenderTargetView(
                 h,
                 &[5.0; 4],
@@ -719,7 +889,10 @@ mod tests {
                 [(1, 48, color.clone()), (1, 56, hit.clone())].into_iter()
             ));
             // Reversing u31 and u32 must not redirect the write.
-            assert!(!pair().resolve(&list, [(1,16,color.clone()),(1,48,hit.clone())].into_iter()));
+            assert!(!pair().resolve(
+                &list,
+                [(1, 16, color.clone()), (1, 48, hit.clone())].into_iter()
+            ));
             let other = crate::resource::reflection_fixture(edge_format.0 as u32, layout, grid);
             let wrong_hit = crate::resource::host_side(other.get()).unwrap().0;
             crate::descriptor::create_srv(null, other.get(), default, base + 24 * 4);
@@ -730,10 +903,10 @@ mod tests {
                 &list,
                 [(1, 48, color.clone()), (1, 16, wrong_hit)].into_iter()
             ));
-            let a = scratch(device, size).unwrap();
-            let b = scratch(device, size).unwrap();
-            let c = scratch(device, size).unwrap();
-            assert!(scratch(device, size).is_err());
+            let a = scratch(device, size, format).unwrap();
+            let b = scratch(device, size, format).unwrap();
+            let c = scratch(device, size, format).unwrap();
+            assert!(scratch(device, size, format).is_err());
             assert!(!Arc::ptr_eq(&a, &b) && !Arc::ptr_eq(&b, &c));
             drop((a, b, c));
             let (src, data) = host.upload_buffer(crate::hostmem::Pool::Bind, 32).unwrap();
@@ -816,10 +989,53 @@ mod tests {
                 &list,
                 [0, 16].into_iter().map(|word| (
                     1,
-                    word,
+                    if word == 0 { 104 } else { word },
                     table_texture(base, word, false).unwrap()
                 ))
             ));
+            if packed {
+                reset_history();
+                let mut view = super::super::View {
+                    world_to_view: [[0.; 4]; 4],
+                    view_to_world: [[0.; 4]; 4],
+                    position: [0.; 3],
+                    scale: [1.; 2],
+                };
+                let run_temporal = |frame, v| {
+                    record(
+                        &list,
+                        &color.texture,
+                        &hit.texture,
+                        size,
+                        format,
+                        layout,
+                        None,
+                        Some((frame, v)),
+                    )
+                    .unwrap();
+                };
+                run_temporal(7, view);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &color.texture,
+                    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                )]);
+                list.list.ClearRenderTargetView(
+                    host.rtv(0, Some(&color.texture), None),
+                    &[1.25, 0.5, 0.25, 1.0],
+                    Some(&[rect(6)]),
+                );
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &color.texture,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                )]);
+                run_temporal(8, view);
+                let original = view;
+                view.position[0] = 1.;
+                assert!(!stable(&original, &view));
+                reset_history();
+            }
             if let Some((b, at)) = &split {
                 for part in 0..crate::indirect::SPLIT {
                     run(
@@ -875,14 +1091,30 @@ mod tests {
             let width = size[0] as usize;
             for y in 0..size[1] as usize {
                 let offset = footprint.Offset as usize + y * footprint.Footprint.RowPitch as usize;
-                let row = ptr.cast::<u8>().add(offset).cast::<[u16; 4]>();
-                values.extend_from_slice(std::slice::from_raw_parts(row, width));
+                let row = ptr.cast::<u8>().add(offset);
+                if packed {
+                    for &v in std::slice::from_raw_parts(row.cast::<u32>(), width) {
+                        // R11G11B10 has the same exponent bias as f16.
+                        values.push([
+                            ((v & 2047) << 4) as u16,
+                            (((v >> 11) & 2047) << 4) as u16,
+                            ((v >> 22) << 5) as u16,
+                            0x3800,
+                        ]);
+                    }
+                } else {
+                    values.extend_from_slice(std::slice::from_raw_parts(
+                        row.cast::<[u16; 4]>(),
+                        width,
+                    ));
+                }
             }
             buffer.Unmap(0, None);
             list.release();
             device.GetDeviceRemovedReason().unwrap();
             for (i, pixel) in values.iter().enumerate() {
                 let expected = match (i % width, i / width) {
+                    (6, 4) if packed => [0x3cc0, 0x3800, 0x3400, 0x3800],
                     (4, 4) if filtered => [0x4000, 0x3c00, 0x3800, 0x3800],
                     (0 | 4 | 8 | 12, 4) => [0x4c00, 0x4800, 0x4400, 0x3800],
                     _ => [0x3c00, 0x3800, 0x3400, 0x3800],

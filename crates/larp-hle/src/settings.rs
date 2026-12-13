@@ -293,7 +293,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
-        Target::ReflectionFilter => larp_gpu::rr::reflection_ask(value.is_some_and(|v| v != 0.0)),
+        Target::ReflectionFilter => larp_gpu::rr::reflection_ask(value.unwrap_or(0.0) as u8),
         Target::NrdHit => larp_gpu::rr::nrd_ask(value.is_some_and(|v| v != 0.0)),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),

@@ -1778,6 +1778,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
+    // Complete guide producers before cutting history or locking the FFX list.
+    crate::list::finish_rr_guides();
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
     if reset {
         crate::rr::reset_guides(Some(crate::queue::presented() + 1));
@@ -1786,6 +1788,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         ran = true;
         // The colour's host copy once, for the upscaler and Ray Reconstruction both.
         let color_res = input_resource(list, title_color).cloned();
+        if crate::rr::probe_t388() {
+            crate::rr::trace_binding(list.id(),"ffx-color",0,0,title_color as usize);
+            crate::rr::trace_binding(list.id(),"ffx-motion",0,0,title_vectors as usize);
+            crate::rr::trace_binding(list.id(),"ffx-depth",0,0,title_depth as usize);
+        }
         let depth_res = input_resource(list, depth);
         let found = (color_res.as_ref().map(Interface::as_raw), depth_res.map(Interface::as_raw), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {

@@ -206,6 +206,7 @@ fn release_refs(refs: Vec<usize>) {
 /// handed over yet.
 #[derive(Default)]
 pub(super) struct Front {
+    guide_stage: Option<usize>,
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
     /// COM objects (`Pipeline`, `Resource`, `Heap`, `Signature`, ...) referenced
@@ -288,9 +289,25 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        if op == RESET || op == Plain::SET_PIPELINE as u64 {
+            self.guide_stage = if crate::rr::sync_guides() {
+                args.first().and_then(|&arg| crate::pipeline::rr_producer(arg as This))
+            } else { None };
+        }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if self.words.len() >= chunk() {
+        if let Some(stage) = self.guide_stage
+            && (op == Plain::DISPATCH as u64 || op == Plain::DISPATCH_X as u64
+                || op == Plain::EXECUTE_INDIRECT as u64)
+        {
+            // Give workers the producer immediately, even for a short list.
+            // A weak reference never extends the life of a discarded recording.
+            let frame = crate::queue::presented() + 1;
+            self.hand_over();
+            if let Some(rec) = &self.recording {
+                held(&GUIDE_JOBS)[stage] = Some((frame, Arc::downgrade(rec)));
+            }
+        } else if self.words.len() >= chunk() {
             self.hand_over();
         }
     }
@@ -362,6 +379,29 @@ impl Front {
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
+    }
+}
+
+type GuideJob = (u64, std::sync::Weak<Recording>);
+static GUIDE_JOBS: Mutex<[Option<GuideJob>; 2]> = Mutex::new([None, None]);
+
+/// Run only already handed-over CPU translation work. Never wait for a
+/// future list close, submission, present, or GPU fence. No locks held here.
+pub(super) fn finish_guides() {
+    if !on() || rewriting() || !crate::rr::sync_guides() { return; }
+    let now = crate::queue::presented() + 1;
+    let jobs = std::mem::take(&mut *held(&GUIDE_JOBS));
+    for (frame, weak) in jobs.into_iter().flatten() {
+        if frame != now { continue; }
+        let Some(rec) = weak.upgrade() else { continue };
+        if rec.translated.load(Acquire) < rec.handed.load(Acquire) {
+            rec.wait(false);
+            static WAITS: AtomicU64 = AtomicU64::new(0);
+            let waits = WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if waits.is_power_of_two() {
+                tracing::info!(waits, frame, "R25.37 joined pending RR producer");
+            }
+        }
     }
 }
 

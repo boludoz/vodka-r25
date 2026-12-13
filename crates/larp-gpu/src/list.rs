@@ -1367,6 +1367,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         list.note_gpu_work();
         list.bump_indirect_epoch();
         // SAFETY: an open list and live textures.
+        if crate::rr::probe_t388() {
+            crate::rr::trace_binding(list.id(),"copy-src",0,0,src as usize);
+            crate::rr::trace_binding(list.id(),"copy-dst",0,0,dst as usize);
+        }
         unsafe { list.list.CopyResource(to, from) };
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
@@ -1496,6 +1500,10 @@ extern "system" fn copy_texture_region(
     }
     uses(list, dst.resource, COPY_DEST);
     crate::texture::host_written(dst.resource);
+    if crate::rr::probe_t388() && src.kind != FOOTPRINT && dst.kind != FOOTPRINT {
+        crate::rr::trace_binding(list.id(),"region-src",0,src.footprint.offset as u32,src.resource as usize);
+        crate::rr::trace_binding(list.id(),"region-dst",0,dst.footprint.offset as u32,dst.resource as usize);
+    }
     let mut to_location = dst;
     to_location.resource = to.as_raw().cast_const().cast();
     let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
@@ -3014,6 +3022,8 @@ mod thin;
 
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`/`auto`).
+pub(crate) fn finish_rr_guides() { thin::finish_guides(); }
+
 pub(crate) fn thin_on() -> bool {
     thin::on()
 }

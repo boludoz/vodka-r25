@@ -5134,7 +5134,7 @@ impl State {
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
-        self.observe_rr_dispatch(p);
+        self.observe_rr_dispatch(list,p);
         if !self.reflection_dispatch(list, p, crate::rr::reflection::Work::Direct([x, y, z]), prior) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -6143,13 +6143,23 @@ impl State {
         true
     }
 
-    fn observe_rr_dispatch(&self, p: &HostPipeline) {
+    fn observe_rr_dispatch(&self, list: &HostList, p: &HostPipeline) {
         if !crate::rr::ready() {
             return;
         }
         if crate::rr::probe_t388() {
             for stage in &p.stages {
                 let hash = stage.shader.hash.as_str();
+                if matches!(hash, "7168dd781ca7efb9" | "d2b169b82f67ec5b" | "ff6fdf23ce0b9048") {
+                    for u in &stage.translated().used {
+                        if u.root == RootType::Table && u.kind == ResourceType::Uav
+                            && let Some(addr) = self.resolve_table_resource(true,u.slot,u.table_offset_dwords)
+                        {
+                            crate::rr::trace_binding(list.id(),hash,u.slot,u.table_offset_dwords,addr);
+                        }
+                    }
+                    continue;
+                }
                 let words: &[u32] = match hash {
                     "63381c3250b287fa" => &[16,56,72,80],
                     "71883e40620a567a" => &[16,40,48,56,64,72,80,88,104],
@@ -6160,7 +6170,7 @@ impl State {
                 };
                 for &word in words {
                     if let Some(address) = self.resolve_table_resource(true,1,word) {
-                        crate::rr::trace_binding(hash,word,address);
+                        crate::rr::trace_binding(list.id(),hash,1,word,address);
                     }
                 }
             }
@@ -8270,7 +8280,7 @@ impl State {
             return false;
         }
         if exec_kind == DISPATCH {
-            self.observe_rr_dispatch(p);
+            self.observe_rr_dispatch(list,p);
             // The CPU knows only the record count. The GPU checks the actual
             // dimensions of both records before filtering or copying back.
             if let Some(work) = crate::rr::reflection::Work::indirect(bounded, at, max, count, exec_stride)
