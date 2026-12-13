@@ -48,6 +48,7 @@ pub enum Target {
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
     NrdHit,
+    ReflectionFilter,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -93,7 +94,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
-            Target::RayReconstruction | Target::NrdHit => Some("off"),
+            Target::RayReconstruction | Target::NrdHit | Target::ReflectionFilter => Some("off"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
@@ -122,6 +123,7 @@ impl Target {
             | Target::Sharpener
             | Target::RayReconstruction
             | Target::NrdHit
+            | Target::ReflectionFilter
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -518,6 +520,16 @@ pub const SETTINGS: &[Setting] = &[
         label: "NRD hit reconstruction",
         about: "Experimental REBLUR 3x3 repair of missing reflection distances for DLSS RR. No temporal NRD color filter. Off restores the original guide.",
         target: Target::NrdHit,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "reflection_filter",
+        page: Page::Picture,
+        label: "Reflection outlier filter",
+        about: "Experimental spatial filter for isolated bright opaque reflections before temporal resolve. May dim small highlights. Independent of NRD.",
+        target: Target::ReflectionFilter,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: None,

@@ -7,6 +7,8 @@
 //! DLSS Super Resolution transparently on any frame whose G-buffer or HDR input is absent.
 
 mod convert;
+pub(crate) mod reflection;
+pub use reflection::{ask as reflection_ask, status as reflection_status};
 pub(crate) mod gbuffer;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
@@ -41,6 +43,8 @@ static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 static FAILED_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
 static NRD: AtomicBool = AtomicBool::new(false);
 static NRD_LAST: AtomicU64 = AtomicU64::new(0);
+static NRD_TOTAL: AtomicU64 = AtomicU64::new(0);
+static NRD_MISMATCH: AtomicU64 = AtomicU64::new(0);
 static NRD_COUNT: AtomicU64 = AtomicU64::new(0);
 static NRD_REASON: AtomicU8 = AtomicU8::new(0);
 const REASONS: [&str; 12] = [
@@ -51,11 +55,31 @@ const REASONS: [&str; 12] = [
 ];
 static NRD_ERROR: AtomicBool = AtomicBool::new(false);
 
+// Sparse descriptor-only trace. A token identifies a host allocation for
+// comparison within a sample, not its contents, GPU execution or lifetime.
+pub(crate) fn probe_t388() -> bool {
+    NRD.load(Relaxed) && (crate::queue::presented() + 1).is_multiple_of(300)
+}
+
+pub(crate) fn trace_binding(shader: &str, word: u32, address: usize) {
+    use std::hash::BuildHasher;
+    static KEY: OnceLock<std::collections::hash_map::RandomState> = OnceLock::new();
+    let Some(held) = crate::resource::held_texture(address) else { return };
+    let Some(tex) = crate::resource::host_copy_made(held.get()) else { return };
+    let token = KEY.get_or_init(Default::default).hash_one(std::sync::Arc::as_ptr(&tex));
+    // SAFETY: tex retains the host allocation; no readback or resource transition.
+    let desc = unsafe { tex.texture.GetDesc() };
+    tracing::info!(frame = crate::queue::presented()+1, shader, word, token,
+        w=desc.Width, h=desc.Height, format=desc.Format.0, "R25.36 t388 binding");
+}
+
 pub fn nrd_ask(on: bool) {
     if NRD.swap(on, Relaxed) != on {
         NRD_LAST.store(0, Relaxed);
         NRD_REASON.store(0, Relaxed);
         NRD_COUNT.store(0, Relaxed);
+        NRD_TOTAL.store(0, Relaxed);
+        NRD_MISMATCH.store(0, Relaxed);
     }
 }
 
@@ -65,16 +89,20 @@ pub fn nrd_status() -> String {
     if NRD_ERROR.load(Relaxed) { return "On - shader unavailable, using normal RR".into(); }
     let last = NRD_LAST.load(Relaxed);
     let now = crate::queue::presented() + 1;
+    let total = NRD_TOTAL.load(Relaxed);
     if last != 0 && (now.saturating_sub(fresh_frames())..=now).contains(&last) {
-        return format!("Active - REBLUR hit only ({} RR frames)", NRD_COUNT.load(Relaxed));
+        return format!("Active - REBLUR hit only ({}/{total} RR frames)", NRD_COUNT.load(Relaxed));
     }
     let count = NRD_COUNT.load(Relaxed);
     let why = if LAST_TAKEN.load(Relaxed) == 1 { "DLSS SR fallback" }
         else { REASONS[usize::from(NRD_REASON.load(Relaxed))] };
-    format!("On - waiting: {why} ({count} used)")
+    format!("On - waiting: {why} ({count}/{total} RR)")
 }
 
 pub(crate) fn nrd_evaluated(applied: bool) {
+    if NRD.load(Relaxed) {
+        NRD_TOTAL.fetch_add(1, Relaxed);
+    }
     if applied && NRD.load(Relaxed) {
         NRD_LAST.store(crate::queue::presented() + 1, Relaxed);
         if NRD_COUNT.fetch_add(1, Relaxed) == 0 {
@@ -451,7 +479,7 @@ pub(crate) fn switching(by_rr: bool) -> bool {
 }
 
 pub(crate) fn took(by_rr: bool) {
-    if !by_rr { nrd_evaluated(false); }
+    if !by_rr { NRD_LAST.store(0, Relaxed); }
     let want = if by_rr { 2 } else { 1 };
     let before = LAST_TAKEN.swap(want, Relaxed);
     if before != 0 && before != want {
@@ -480,7 +508,7 @@ pub(crate) fn reset_guides(keep_frame: Option<u64>) {
 }
 
 pub(crate) fn release_guides() {
-    nrd_evaluated(false);
+    NRD_LAST.store(0, Relaxed);
     reset_guides(None);
     convert::release_targets();
 }
@@ -591,6 +619,13 @@ pub(crate) fn gather(
     if projection_valid && !hit_off() {
         let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some((_, sampled)), Some((_, frame))) = (camera, noted) {
+            if sampled == frame && frame != bound.frame && NRD.load(Relaxed) {
+                let misses = NRD_MISMATCH.fetch_add(1, Relaxed) + 1;
+                if misses.is_power_of_two() {
+                    tracing::info!(misses, now, camera = sampled, hit = frame, gbuffer = bound.frame,
+                        used = NRD_COUNT.load(Relaxed), "R25.36 NRD guide mismatch");
+                }
+            }
             reason = if sampled != frame { 5 } else if frame != bound.frame { 6 } else { 7 };
         }
         if let Some((res, frame)) = noted

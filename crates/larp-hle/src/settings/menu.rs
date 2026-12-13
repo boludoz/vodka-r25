@@ -294,7 +294,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         // Refresh the live status even when the user is not pressing a key.
         let list = on_page(s, s.menu.page);
         if let Some(&index) = list.get(s.menu.cursor[s.menu.page])
-            && matches!(s.opts[index].def.target, Target::NrdHit | Target::RayReconstruction)
+            && matches!(s.opts[index].def.target, Target::ReflectionFilter | Target::NrdHit | Target::RayReconstruction)
         {
             show(s);
         }

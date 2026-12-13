@@ -245,7 +245,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::RayReconstruction | Target::NrdHit | Target::ScreenEffect(_) | Target::Hdr => {
+        Target::RayReconstruction | Target::ReflectionFilter | Target::NrdHit | Target::ScreenEffect(_) | Target::Hdr => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -293,6 +293,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
+        Target::ReflectionFilter => larp_gpu::rr::reflection_ask(value.is_some_and(|v| v != 0.0)),
         Target::NrdHit => larp_gpu::rr::nrd_ask(value.is_some_and(|v| v != 0.0)),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
@@ -330,6 +331,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
+        Target::ReflectionFilter => larp_gpu::rr::reflection_status(),
         Target::NrdHit => larp_gpu::rr::nrd_status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
@@ -712,6 +714,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Sharpener
             | Target::RayReconstruction
             | Target::NrdHit
+            | Target::ReflectionFilter
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -751,6 +754,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Sharpener
             | Target::RayReconstruction
             | Target::NrdHit
+            | Target::ReflectionFilter
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail

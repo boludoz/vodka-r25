@@ -2140,6 +2140,19 @@ impl Held {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn reflection_fixture(format: u32, layout: u32, size: [u32; 2]) -> Held {
+    let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+    let desc = ResourceDesc {
+        dimension: 3, alignment: 0, width: u64::from(size[0]), height: size[1], depth_or_array_size: 1,
+        mip_levels: 1, format, sample_count: 1, sample_quality: 0, layout: 0, flags: 5,
+    };
+    let mut out: This = std::ptr::null();
+    let hr = committed(&heap, 0, &desc, layout, std::ptr::null(), &[], &RESOURCE_IIDS[0], &mut out);
+    assert_eq!(hr, S_OK);
+    Held(out)
+}
+
 impl Drop for Held {
     fn drop(&mut self) {
         resource_release(self.0);
