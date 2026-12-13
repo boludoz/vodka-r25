@@ -1,6 +1,6 @@
 # VODKA
 
-**[R25.34 · Integración local sobre Vodka 0.6.3 y pruebas](R25.md)**
+**[R25.35 · Integración local sobre Vodka 0.7.0 y pruebas](R25.md)**
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 

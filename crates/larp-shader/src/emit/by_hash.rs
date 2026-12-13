@@ -57,6 +57,18 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
+// R25.35: scope the precision change to translated tiled sun shadows.
+const TILED_SHADOWS: &[u64] = &[
+    0xab5455fc6abb804f, 0x31d703207b51549a, 0x1d44a723bdebbf27, 0x65de113e23fa4fdd,
+    0x466ec41d3f9d24c0, 0x56f3bf2d9388e5a7, 0x240cb516c1af0bc3, 0xb4b0427232707598,
+    0xabd7a22106898c66, 0xd7db57731ada919b, 0x804b342cb4b9d1e9,
+    0x922e1d0ee1e19a85, 0xbe6ce5d849d51127,
+];
+
+pub(super) fn tiled_shadow() -> bool {
+    TILED_SHADOWS.contains(&current_hash())
+}
+
 const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
@@ -795,21 +807,32 @@ mod tiled_shadow_tests {
     use super::stripped_gone_of;
 
     #[test]
+    fn precision_changes_stay_in_shadow_passes() {
+        let _scope = super::enter_hash(0xab5455fc6abb804f);
+        assert!(super::tiled_shadow());
+        {
+            let _other = super::enter_hash(0x71883e40620a567a);
+            assert!(!super::tiled_shadow());
+        }
+        assert!(super::tiled_shadow());
+    }
+
+    #[test]
     fn tiled_shadows_keep_distinct_routes_and_guarded_fallbacks() {
         let paired = [
             0xab5455fc6abb804f, 0x31d703207b51549a, 0x1d44a723bdebbf27,
             0x65de113e23fa4fdd, 0x466ec41d3f9d24c0, 0x56f3bf2d9388e5a7,
             0x240cb516c1af0bc3, 0xb4b0427232707598, 0xabd7a22106898c66,
             0xd7db57731ada919b, 0x804b342cb4b9d1e9, // existing MiscCB route
+            0x922e1d0ee1e19a85, 0xbe6ce5d849d51127, // two #432 routes, measured faster paired
         ];
         for h in paired {
             assert_eq!(super::rule_of(h), Some(super::Rule::LanePairs), "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded fallback: {h:016x}");
         }
-        // The six #432 routes, plus the translated fallback for plain Cascades.
+        // The four other #432 routes, plus the translated fallback for plain Cascades.
         for h in [0xf133e35efed2a48a, 0x20b78ee12ecdb57d, 0xce79e9eba7ae0348,
-                  0xfa0bd10a35bfef3c, 0x922e1d0ee1e19a85, 0xbe6ce5d849d51127,
-                  0x191ecaed66eea3b1] {
+                  0xfa0bd10a35bfef3c, 0x191ecaed66eea3b1] {
             assert_eq!(super::rule_of(h), None, "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
         }

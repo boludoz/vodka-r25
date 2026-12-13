@@ -13103,6 +13103,29 @@ mod pr3145_tests {
     }
 
     #[test]
+    fn exact_multiply_adds_are_never_fused_or_fast() {
+        let count = |mul: Bin, add: Bin| {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let ptr = s.m.global("in", f32t, 3);
+            let [a, x, c] = std::array::from_fn(|_| s.m.load(b, ptr));
+            let m = s.m.bin(b, mul, a, x);
+            let r = s.m.bin(b, add, m, c);
+            s.m.store(b, ptr, r);
+            s.m.terminate(b, Term::Ret);
+            s.m.set_fast_fp(true);
+            s.m.set_allow_fmad_contract(true);
+            s.m.optimise(super::ALL);
+            let V::Inst(r) = r else { unreachable!() };
+            matches!(s.m.insts[r as usize].op, Op::Call(..))
+        };
+        assert!(count(Bin::Mul, Bin::Add), "the plain pair is fused: the test sees the pass");
+        assert!(!count(Bin::ExactMul, Bin::ExactAdd));
+        assert_eq!((Bin::ExactAdd.code(), Bin::ExactMul.code()), (0, 2));
+    }
+
+    #[test]
     fn selective_fast_fp_preserves_sv_position_and_contracts_shading() {
         let mut s = crate::emit::shader::Shader::new(false);
         let b = s.entry;

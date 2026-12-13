@@ -1338,9 +1338,13 @@ mod tests {
 
     #[test]
     fn shader_splits_as_the_host_executes() {
-        assert!(SOURCE.contains(&format!("static const uint SPLIT = {SPLIT};")));
-        assert!(SOURCE.contains(&format!("given.x <= SPLIT * {PART}u")));
-        assert!(SOURCE.contains(&format!("min(groups.x - before, {PART}u)")));
+        // Since 0.7 the host prepends the limits when creating the PSO.
+        let shader = clamp_source(SPLIT);
+        assert!(shader.contains(&format!("static const uint SPLIT = {SPLIT}u;")));
+        assert!(shader.contains(&format!("static const uint PART = {PART}u;")));
+        assert!(shader.contains(&format!("static const uint PART_WORDS = {}u;", PART_BYTES / 4)));
+        assert!(shader.contains("given.x <= SPLIT * PART"));
+        assert!(shader.contains("min(groups.x - before, PART)"));
     }
 
     #[test]
